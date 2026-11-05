@@ -18,8 +18,16 @@ impl GuiApp {
         match key {
             "watchdog" => {
                 let running = util::watcher_running_pid();
+                let admin = self
+                    .status
+                    .pointer("/watchdog/is_admin")
+                    .and_then(|value| value.as_bool())
+                    .unwrap_or(false);
                 match running {
-                    Some(pid) => format!("运行中（PID {pid}）"),
+                    Some(pid) => format!(
+                        "运行中（PID {pid}，{}权限）",
+                        if admin { "管理员" } else { "普通用户" }
+                    ),
                     None => "未运行".to_string(),
                 }
             }
@@ -86,8 +94,9 @@ impl GuiApp {
                 )
             }
             "self" => format!(
-                "WS {} MB / Handles {} / CPU {}%（单核）",
+                "WS {} MB / Private {} MB / Handles {} / CPU {}%（单核）",
                 self.status_text("/watchdog/self_working_set_mb", "?"),
+                self.status_text("/watchdog/self_private_mb", "?"),
                 self.status_text("/watchdog/self_handles", "?"),
                 self.status_text("/watchdog/self_cpu_pct_one_core", "?")
             ),

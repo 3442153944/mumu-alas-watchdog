@@ -305,6 +305,9 @@ impl LogWatcher {
         if self.stuck_keys.contains(&key) {
             false
         } else {
+            if self.stuck_keys.len() > 5000 {
+                self.stuck_keys.clear();
+            }
             self.stuck_keys.insert(key);
             true
         }

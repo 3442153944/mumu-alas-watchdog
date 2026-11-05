@@ -131,7 +131,10 @@ pub fn run_cmd<S: AsRef<std::ffi::OsStr>>(program: S, args: &[&str], timeout: Du
             Ok(Some(_)) => break,
             Ok(None) => {
                 if Instant::now() >= deadline {
-                    let _ = child.kill();
+                    let pid = child.id();
+                    // 只 kill 子进程本身可能留下继承管道的孙进程，导致下面读取管道时永久阻塞。
+                    // 这里按进程树结束，确保 MuMuManager 等命令不会留下残留进程。
+                    let _ = taskkill_tree(pid);
                     let _ = child.wait();
                     let output = drain_output(&mut child);
                     return CmdResult {

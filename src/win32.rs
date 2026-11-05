@@ -19,6 +19,10 @@ use windows_sys::Win32::System::Threading::{
     GetCurrentProcess, GetProcessHandleCount, GetProcessTimes, OpenProcess,
     QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
 };
+use windows_sys::Win32::UI::Shell::{IsUserAnAdmin, ShellExecuteW};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    MessageBoxW, MB_ICONERROR, MB_OK, SW_SHOWNORMAL,
+};
 
 const SYNCHRONIZE: u32 = 0x0010_0000;
 const PROCESS_QUERY_INFORMATION: u32 = 0x0400;
@@ -223,5 +227,96 @@ pub fn wait_with_timeout(pid: u32, timeout: std::time::Duration) -> bool {
             return false;
         }
         std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+}
+
+fn wide_text(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// 当前进程是否拥有管理员令牌。
+pub fn is_admin() -> bool {
+    unsafe { IsUserAnAdmin() != 0 }
+}
+
+pub fn show_error(message: &str) {
+    let title = wide_text("MuMu + Alas 看门狗");
+    let text = wide_text(message);
+    unsafe {
+        MessageBoxW(
+            std::ptr::null_mut(),
+            text.as_ptr(),
+            title.as_ptr(),
+            MB_OK | MB_ICONERROR,
+        );
+    }
+}
+
+/// 按 Windows 命令行规则给参数加引号。
+fn quote_arg(arg: &str) -> String {
+    if arg.is_empty() {
+        return "\"\"".to_string();
+    }
+    if !arg.contains([' ', '\t', '"']) {
+        return arg.to_string();
+    }
+    let mut quoted = String::from("\"");
+    let mut backslashes = 0usize;
+    for ch in arg.chars() {
+        match ch {
+            '\\' => {
+                backslashes += 1;
+                quoted.push('\\');
+            }
+            '"' => {
+                for _ in 0..(backslashes + 1) {
+                    quoted.push('\\');
+                }
+                quoted.push('"');
+                backslashes = 0;
+            }
+            _ => {
+                backslashes = 0;
+                quoted.push(ch);
+            }
+        }
+    }
+    for _ in 0..backslashes {
+        quoted.push('\\');
+    }
+    quoted.push('"');
+    quoted
+}
+
+/// 用 UAC 重新启动自己（runas），成功表示已交给系统提权。
+pub fn relaunch_as_admin(args: &[String]) -> Result<(), String> {
+    let exe = std::env::current_exe().map_err(|err| format!("找不到当前程序: {err}"))?;
+    let params = args.iter().map(|arg| quote_arg(arg)).collect::<Vec<_>>().join(" ");
+    let operation = wide_text("runas");
+    let exe_wide = wide_text(&exe.to_string_lossy());
+    let params_wide = wide_text(&params);
+    let cwd_wide = std::env::current_dir()
+        .ok()
+        .map(|dir| wide_text(&dir.to_string_lossy()));
+    let code = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            operation.as_ptr(),
+            exe_wide.as_ptr(),
+            params_wide.as_ptr(),
+            cwd_wide
+                .as_ref()
+                .map(|dir| dir.as_ptr())
+                .unwrap_or(std::ptr::null()),
+            SW_SHOWNORMAL,
+        ) as isize
+    };
+    if code > 32 {
+        Ok(())
+    } else {
+        Err(format!(
+            "申请管理员权限失败（ShellExecute 返回 {code}，{}）",
+            std::io::Error::last_os_error()
+        ))
     }
 }

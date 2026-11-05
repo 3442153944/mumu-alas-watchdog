@@ -342,7 +342,8 @@ unsafe fn show_menu(hwnd: HWND) {
             open_console();
         }
         MENU_EXIT => {
-            let _ = std::fs::write(constants::flag_stop(), util::now_text());
+            // 手动退出：写手动停止标记，结束 GUI 等其它看门狗进程，主循环随后退出。
+            crate::watchdog::request_manual_shutdown();
         }
         _ => {}
     }

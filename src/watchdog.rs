@@ -45,6 +45,7 @@ pub struct Watchdog {
     started_at: DateTime<Local>,
     supervisor_installed: bool,
     self_restart_warned: bool,
+    last_cooldown_warn: Option<DateTime<Local>>,
     mumu_info_at: Option<Instant>,
     cpu_sample: Option<(Instant, f64)>,
     cpu_pct_one_core: Option<f64>,
@@ -82,6 +83,7 @@ impl Watchdog {
             started_at: Local::now(),
             supervisor_installed: false,
             self_restart_warned: false,
+            last_cooldown_warn: None,
             mumu_info_at: None,
             cpu_sample: crate::win32::self_cpu_seconds().map(|cpu| (Instant::now(), cpu)),
             cpu_pct_one_core: None,
@@ -151,6 +153,32 @@ impl Watchdog {
         }
     }
 
+    /// 自动巡检触发重启前先检查冷却期，避免“失败 → 立即再触发”的无限重启风暴。
+    fn trigger_auto_full_cycle(&mut self, reason: impl Into<String>) {
+        if self.pending_full_cycle.is_some() {
+            return;
+        }
+        let reason = reason.into();
+        if let Some(retry_at) = self.retry_at {
+            if Local::now() < retry_at {
+                let now = Local::now();
+                if self
+                    .last_cooldown_warn
+                    .map(|last| (now - last).num_seconds() >= 300)
+                    .unwrap_or(true)
+                {
+                    log::warn!(
+                        "[计划] 检测到异常（{reason}），但处于重启冷却期，最早 {} 再重试",
+                        retry_at.format("%H:%M:%S")
+                    );
+                    self.last_cooldown_warn = Some(now);
+                }
+                return;
+            }
+        }
+        self.pending_full_cycle = Some(reason);
+    }
+
     pub fn compute_next_restart(&self, now: DateTime<Local>) -> DateTime<Local> {
         schedule::compute_next_restart(
             now,
@@ -172,15 +200,30 @@ impl Watchdog {
         let result = (|| -> Result<(), String> {
             log::info!("[重启] 步骤 1/6：结束 Alas");
             self.alas.stop();
+            if self.manual_stop_pending() {
+                return Err("收到退出请求，已中止本次重启（Alas 已结束）".to_string());
+            }
             log::info!("[重启] 步骤 2/6：关闭 MuMu 实例");
             self.emulator.shutdown()?;
+            if self.manual_stop_pending() {
+                return Err("收到退出请求，已中止本次重启（MuMu 已关闭）".to_string());
+            }
             log::info!("[重启] 步骤 3/6：启动 MuMu 实例");
             let info = self.emulator.launch()?;
             self.remember_emulator(&info);
+            if self.manual_stop_pending() {
+                return Err("收到退出请求，已中止本次重启（MuMu 已启动）".to_string());
+            }
             log::info!("[重启] 步骤 4/6：等待 ADB 恢复");
             self.emulator.wait_adb_ready()?;
+            if self.manual_stop_pending() {
+                return Err("收到退出请求，已中止本次重启（ADB 已恢复）".to_string());
+            }
             log::info!("[重启] 步骤 5/6：启动 Alas");
             self.alas.bring_up()?;
+            if self.manual_stop_pending() {
+                return Err("收到退出请求，已中止本次重启（Alas 已启动）".to_string());
+            }
             log::info!("[重启] 步骤 6/6：等待游戏脚本自动开始");
             let electron_alive = || self.alas.electron_main_pid().is_some();
             let webui_ok = || self.alas.webui_ok();
@@ -217,6 +260,7 @@ impl Watchdog {
                     "time": util::now_text(),
                     "ok": false,
                     "reason": reason,
+                    "error": err,
                     "duration_seconds": started.elapsed().as_secs(),
                 }));
             }
@@ -234,7 +278,13 @@ impl Watchdog {
         let snapshot = self.logwatch.offsets_snapshot();
         let result = (|| -> Result<(), String> {
             self.alas.stop();
+            if self.manual_stop_pending() {
+                return Err("收到退出请求，已中止重启 Alas（进程已结束）".to_string());
+            }
             self.alas.bring_up()?;
+            if self.manual_stop_pending() {
+                return Err("收到退出请求，已中止重启 Alas（进程已启动）".to_string());
+            }
             let electron_alive = || self.alas.electron_main_pid().is_some();
             let webui_ok = || self.alas.webui_ok();
             let mut offsets = snapshot.clone();
@@ -275,8 +325,8 @@ impl Watchdog {
                 self.emulator.info(None)?
             }
         };
-        if !Emulator::is_running(&info) {
-            log::info!("[启动] 模拟器未运行，正在启动");
+        if !self.emulator.instance_running(&info) {
+            log::info!("[启动] 系统 API 确认模拟器未运行，正在启动");
             let info = self.emulator.launch()?;
             self.remember_emulator(&info);
         }
@@ -320,14 +370,14 @@ impl Watchdog {
             match self.emulator.info(None) {
                 Ok(info) => {
                     self.mumu_fail = 0;
-                    if !Emulator::is_running(&info) {
+                    if !self.emulator.instance_running(&info) {
                         self.emulator_missing += 1;
                         log::warn!(
                             "[巡检] 检测到 MuMu 实例未运行（{}/2）",
                             self.emulator_missing
                         );
                         if self.emulator_missing >= 2 && self.settings.restart_if_emulator_down {
-                            self.pending_full_cycle = Some("模拟器未运行".to_string());
+                            self.trigger_auto_full_cycle("模拟器未运行");
                         }
                         return;
                     }
@@ -344,7 +394,7 @@ impl Watchdog {
                     if self.mumu_fail >= self.settings.adb_fail_threshold
                         && self.settings.restart_if_emulator_down
                     {
-                        self.pending_full_cycle = Some("MuMu 控制接口无响应".to_string());
+                        self.trigger_auto_full_cycle("MuMu 控制接口无响应");
                     }
                     return;
                 }
@@ -355,7 +405,7 @@ impl Watchdog {
                 self.emulator_missing += 1;
                 log::warn!("[巡检] MuMu 进程已退出（{}/2）", self.emulator_missing);
                 if self.emulator_missing >= 2 && self.settings.restart_if_emulator_down {
-                    self.pending_full_cycle = Some("模拟器进程已退出".to_string());
+                    self.trigger_auto_full_cycle("模拟器进程已退出");
                 }
                 return;
             }
@@ -372,7 +422,9 @@ impl Watchdog {
                         commit_gb,
                         self.settings.mumu_memory_limit_gb
                     );
-                    self.pending_full_cycle = Some(format!("模拟器内存超限（{commit_gb:.2} GB）"));
+                    self.trigger_auto_full_cycle(format!(
+                        "模拟器内存超限（{commit_gb:.2} GB）"
+                    ));
                     return;
                 }
             }
@@ -395,7 +447,7 @@ impl Watchdog {
             self.emulator
                 .adb(&["connect", &self.emulator.serial], Duration::from_secs(30));
             if self.adb_fail >= self.settings.adb_fail_threshold {
-                self.pending_full_cycle = Some("ADB 连接丢失".to_string());
+                self.trigger_auto_full_cycle("ADB 连接丢失");
             }
             return;
         }
@@ -580,7 +632,9 @@ impl Watchdog {
     fn handle_flags(&mut self) {
         if constants::flag_stop().exists() {
             let _ = fs::remove_file(constants::flag_stop());
-            log::info!("收到停止请求，准备退出（若正在重启会等本次重启结束）");
+            let _ = fs::write(constants::manual_stop_flag(), util::now_text());
+            log::info!("收到停止请求：结束其它看门狗进程，准备退出");
+            kill_other_watchdog_processes();
             self.stop_requested = true;
             return;
         }
@@ -595,9 +649,15 @@ impl Watchdog {
         }
     }
 
+    fn manual_stop_pending(&self) -> bool {
+        self.stop_requested || constants::flag_stop().exists()
+    }
+
     fn emulator_quick_ok(&self) -> bool {
         match self.emulator.info(None) {
-            Ok(info) => Emulator::is_running(&info) && self.emulator.adb_state() == "device",
+            Ok(info) => {
+                self.emulator.instance_running(&info) && self.emulator.adb_state() == "device"
+            }
             Err(_) => false,
         }
     }
@@ -619,10 +679,17 @@ impl Watchdog {
             } else {
                 self.failures += 1;
                 let multiplier = 1u64 << std::cmp::min(self.failures.saturating_sub(1), 4);
-                let delay = (self.settings.retry_delay * multiplier).min(1800);
-                self.retry_at = Some(Local::now() + chrono::Duration::seconds(delay as i64));
+                let delay = if self.failures >= 10 {
+                    // 连续失败很多次，降低重试频率并要求人工检查 MuMu，避免重启风暴。
+                    3600
+                } else {
+                    (self.settings.retry_delay * multiplier).min(1800)
+                };
+                let retry_at = Local::now() + chrono::Duration::seconds(delay as i64);
+                self.retry_at = Some(retry_at);
                 log::warn!(
-                    "[计划] 重启失败，将在 {delay} 秒后重试（连续失败 {} 次）",
+                    "[计划] 重启失败，将在 {}（{delay} 秒后）重试；冷却期内不再由巡检自动触发（连续失败 {} 次）",
+                    retry_at.format("%H:%M:%S"),
                     self.failures
                 );
             }
@@ -813,6 +880,8 @@ impl Watchdog {
         if reasons.is_empty() {
             return;
         }
+        // 监督者任务可能在看门狗启动之后才安装/移除，这里按需刷新，避免误判而放弃自重启。
+        self.supervisor_installed = supervisor_installed();
         let reason = reasons.join("；");
         if self.supervisor_installed {
             log::warn!("[自监控] 触发有序自重启：{reason}（由计划任务监督者拉起）");
@@ -895,6 +964,23 @@ impl Watchdog {
                 None => "未运行".to_string(),
             }
         );
+        let daemon_admin = util::read_json(&constants::status_json()).and_then(|value| {
+            value
+                .pointer("/watchdog/is_admin")
+                .and_then(|admin| admin.as_bool())
+        });
+        outln!(
+            "看门狗权限: {}",
+            match daemon_admin {
+                Some(true) => "管理员（守护进程，可结束 MuMu 受保护进程）",
+                Some(false) => "普通用户（守护进程，部分 MuMu 进程可能无法结束）",
+                None if crate::win32::is_admin() => "管理员（当前检查进程；看门狗未运行）",
+                None => "普通用户（当前检查进程；看门狗未运行）",
+            }
+        );
+        if crate::watchdog::manual_stop_requested() {
+            outln!("手动停止:   是（监督者不会自动拉起；执行 --start 恢复）");
+        }
         outln!("配置文件:   {}", self.settings.path.display());
         outln!("日志目录:   {}", self.settings.log_dir.display());
         outln!("状态文件:   {}", constants::status_json().display());
@@ -920,11 +1006,21 @@ impl Watchdog {
         match self.emulator.info(None) {
             Ok(info) => {
                 outln!("[MuMu 模拟器]");
+                outln!(
+                    "  {:<14}: 系统 API 进程存活={}，实例进程数={}",
+                    "系统 API",
+                    if self.emulator.instance_running(&info) {
+                        "是"
+                    } else {
+                        "否"
+                    },
+                    self.emulator.instance_process_pids().len()
+                );
                 for (key, label) in [
                     ("name", "名称"),
                     ("index", "实例编号"),
-                    ("is_process_started", "进程已启动"),
-                    ("is_android_started", "Android 已启动"),
+                    ("is_process_started", "MuMu自报已启动"),
+                    ("is_android_started", "MuMu自报Android"),
                     ("player_state", "状态"),
                     ("pid", "进程 PID"),
                     ("adb_port", "ADB 端口"),
@@ -1098,7 +1194,69 @@ pub fn supervisor_installed() -> bool {
     result.rc == 0
 }
 
+pub fn manual_stop_requested() -> bool {
+    constants::manual_stop_flag().exists()
+}
+
+pub fn clear_manual_stop() {
+    let _ = fs::remove_file(constants::manual_stop_flag());
+    let _ = fs::remove_file(constants::stop_requester_file());
+}
+
+fn shutdown_requester_pid() -> Option<u32> {
+    fs::read_to_string(constants::stop_requester_file())
+        .ok()
+        .and_then(|text| text.trim().parse::<u32>().ok())
+}
+
+/// 结束除当前进程、以及正在执行 `--stop` 的客户端之外的看门狗进程（GUI/残留实例）。
+pub fn kill_other_watchdog_processes() -> usize {
+    let self_pid = std::process::id();
+    let requester = shutdown_requester_pid();
+    let mut killed = 0;
+    for entry in crate::win32::list_processes() {
+        if entry.pid == self_pid
+            || Some(entry.pid) == requester
+            || !entry.name.eq_ignore_ascii_case("MuMuAlasWatchdog.exe")
+        {
+            continue;
+        }
+        log::warn!("[退出] 结束其它看门狗进程 pid={}", entry.pid);
+        if util::taskkill_tree(entry.pid) {
+            killed += 1;
+        }
+    }
+    killed
+}
+
+fn perform_manual_shutdown() {
+    let _ = fs::write(constants::flag_stop(), util::now_text());
+    let _ = fs::write(constants::manual_stop_flag(), util::now_text());
+    kill_other_watchdog_processes();
+}
+
+/// 托盘“退出看门狗”入口（运行在守护进程内，自己会被 self_pid 排除）。
+pub fn request_manual_shutdown() {
+    // 清掉可能残留的客户端 PID，避免误排除。
+    let _ = fs::remove_file(constants::stop_requester_file());
+    perform_manual_shutdown();
+}
+
+/// 命令行 `--stop` 入口：先登记自己的 PID，守护清理时不要把它杀掉。
+pub fn request_manual_shutdown_from_cli() {
+    let _ = fs::write(
+        constants::stop_requester_file(),
+        std::process::id().to_string(),
+    );
+    perform_manual_shutdown();
+}
+
 pub fn run_daemon(settings: Settings) -> Result<(), String> {
+    if crate::win32::is_admin() {
+        log::info!("[权限] 守护进程以管理员权限运行，可完整结束 MuMu 受保护进程");
+    } else {
+        log::warn!("[权限] 守护进程以普通用户权限运行，部分 MuMu 进程可能无法结束；请以管理员身份重启");
+    }
     let Some(_instance) = crate::instance::InstanceGuard::acquire("watchdog")? else {
         outln!("看门狗已在运行，本次不重复启动");
         return Ok(());
@@ -1115,6 +1273,7 @@ pub fn run_daemon(settings: Settings) -> Result<(), String> {
     ] {
         let _ = fs::remove_file(path);
     }
+    crate::integrations::upgrade_supervisor_if_needed();
     let mut tray = match crate::tray::Tray::start("MuMu + Alas 看门狗（运行中）") {
         Ok(tray) => Some(tray),
         Err(err) => {

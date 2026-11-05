@@ -30,6 +30,7 @@ pub fn build_status(
         "watchdog": {
             "pid": std::process::id(),
             "version": crate::constants::VERSION,
+            "is_admin": crate::win32::is_admin(),
             "uptime_seconds": (Local::now() - started_at).num_seconds().max(0),
             "next_restart": next_restart.map(|time| time.format("%Y-%m-%d %H:%M:%S").to_string()),
             "cycle_count": cycle_count,
@@ -46,7 +47,10 @@ pub fn build_status(
 
     match emulator.info(None) {
         Ok(info) => {
-            let pid = info.get("pid").and_then(|value| value.as_u64());
+            let reported_pid = info.get("pid").and_then(|value| value.as_u64());
+            // 进程存活/内存/启动时间全部以系统 API 为准，不信任 MuMuManager 自报字段。
+            let api_alive = emulator.instance_running(&info);
+            let pid = reported_pid.filter(|pid| emulator.pid_is_instance_process(*pid as u32));
             let (working_set_gb, commit_gb) = pid
                 .and_then(|pid| win32::process_memory(pid as u32))
                 .map(|(working_set, private)| {
@@ -67,9 +71,11 @@ pub fn build_status(
                 "name": info.get("name"),
                 "index": info.get("index"),
                 "state": info.get("player_state"),
-                "is_process_started": info.get("is_process_started").and_then(|value| value.as_bool()).unwrap_or(false),
-                "is_android_started": info.get("is_android_started").and_then(|value| value.as_bool()).unwrap_or(false),
-                "pid": pid,
+                "is_process_started": api_alive,
+                "api_process_alive": api_alive,
+                "mumu_reported_process_started": info.get("is_process_started").and_then(|value| value.as_bool()).unwrap_or(false),
+                "is_android_started": info.get("is_android_started").and_then(|value| value.as_bool()).unwrap_or(false) && api_alive,
+                "pid": pid.or(reported_pid),
                 "adb_port": info.get("adb_port"),
                 "working_set_gb": working_set_gb,
                 "commit_gb": commit_gb,
@@ -197,6 +203,10 @@ pub fn format_lines(status: &Json, next_restart: Option<DateTime<Local>>) -> Vec
         .pointer("/watchdog/self_handles")
         .and_then(|value| value.as_u64())
         .unwrap_or(0);
+    let self_private = status
+        .pointer("/watchdog/self_private_mb")
+        .and_then(|value| value.as_f64())
+        .unwrap_or(0.0);
     let self_cpu = status
         .pointer("/watchdog/self_cpu_pct_one_core")
         .and_then(|value| value.as_f64());
@@ -204,7 +214,7 @@ pub fn format_lines(status: &Json, next_restart: Option<DateTime<Local>>) -> Vec
         .map(|pct| format!(" / CPU {pct:.2}%"))
         .unwrap_or_default();
     lines.push(format!(
-        "[状态] 看门狗自身: WS {self_ws:.1} MB / Handles {self_handles}{cpu_text} | 计划: {}",
+        "[状态] 看门狗自身: WS {self_ws:.1} MB / Private {self_private:.1} MB / Handles {self_handles}{cpu_text} | 计划: {}",
         next_restart
             .map(|time| time.format("%Y-%m-%d %H:%M:%S").to_string())
             .unwrap_or_else(|| "尚未安排".to_string())

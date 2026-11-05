@@ -21,6 +21,8 @@
 - **长期无人值守**：开机自启 + 计划任务监督者（每 2 分钟 `--ensure`）+ 自身资源阈值自重启；
 - **可观测**：按天滚动日志、status.json、自身 CPU/内存/句柄指标、panic 落盘 `crash.log`；
 - **单实例**：重复打开 GUI 会唤起已有窗口；后台只允许一个实例；
+- **管理员权限**：启动时自动通过 UAC 提权；后续拉起的 GUI/守护/子进程继承管理员令牌；
+- **系统 API 判定**：实例是否运行以 Windows 进程 API 为准，不依赖 MuMuManager 自报字段；
 - **低开销**：守护进程空闲约 0.1% 单核 / 15 MB 内存。
 
 ## 工作原理
@@ -40,10 +42,28 @@
 - 模拟器进程存活、提交内存（可选上限）；
 - Alas Electron 主进程数、WebUI 可访问性；
 - 当前任务的最后日志时间（疑似卡死可触发完整重启）；
-- 失败重试与冷却：重启失败按指数退避重试，避免连续失败刷屏。
+- 失败保护：重启失败后按指数退避进入冷却（最长 30 分钟；连续失败 10 次后按 1 小时），
+  冷却期内巡检不会重复触发重启，避免异常时形成重启风暴；
+- 启动硬恢复：MuMu 实例启动超时时，**按进程树多轮结束 MuMu 全部相关进程**
+  （MuMuNxMain/MuMuNxDevice/MuMuNxService/MuMuNxSVC，以及 CefViewWing、crashpad_handler 等子进程；
+  远程控制服务除外），重置 ADB，再重启 MuMu 主程序重试，并记录 `MuMuManager launch`
+  的返回码与等待状态；无法结束的进程会记录“可能需要管理员权限”。
+- 自身资源超阈值时动态刷新监督者状态，确认监督者存在后才有序自退出。
 
 > MuMuManager 单次 `info` 查询实测消耗 100~220ms CPU，因此只在状态采集周期（默认 300 秒）
 > 或进程丢失时查询；平时的存活检查使用缓存的 PID，避免每分钟启动 MuMuManager。
+
+### 权限与状态判定
+
+- 启动 GUI / 守护 / 重启 / 安装监督者时，如果当前不是管理员，会自动用 `ShellExecuteW("runas")`
+  重新启动自己并请求 UAC；用户同意后，后续 `--daemon`、GUI、脚本子进程都继承管理员令牌。
+- `--check`、`--stop`、自启快捷方式管理不需要管理员权限，不会弹 UAC。
+- 监督者计划任务以 **HIGHEST** 运行，后台 `--ensure` 拉起守护时无需 UAC；旧 LIMITED 任务会在
+  管理员守护启动时自动升级。
+- 模拟器是否运行**以系统 API 为准**：用 `OpenProcess` + 进程映像路径 + 进程树判断
+  `MuMuNxDevice.exe` 及其子进程；MuMuManager 的 `is_process_started/is_android_started`
+  仅作为参考字段。启动等待时若系统 API 显示进程存活、ADB 已连接，会忽略 MuMu 自报的滞后状态。
+- 关闭/重启时同样用系统 API 复核，“MuMuManager 说已关闭”不会再作为唯一依据。
 
 ## 系统托盘与窗口行为
 
@@ -71,7 +91,17 @@
 > 隐藏窗口可占用 **90%+ 单核**。因此采用“关闭控制台 = 退出 GUI，后台常驻托盘”的方案，
 > 既符合“关闭回托盘”的直觉，又避免隐藏窗口空转。
 
-要完全退出守护进程：托盘右键“退出看门狗”，或执行 `MuMuAlasWatchdog.exe --stop`。
+### 完全退出（手动停止）
+
+托盘右键“退出看门狗”或执行 `MuMuAlasWatchdog.exe --stop` 会：
+
+1. 写入 `manual_stop.flag`（手动停止标记）和停止标记；
+2. 结束 GUI、守护进程以及其它残留看门狗进程；
+3. 若正在执行重启，会在当前步骤结束后中止并退出；
+4. 监督者任务仍每 2 分钟运行 `--ensure`，但看到手动停止标记后**不会自动拉起**。
+
+恢复运行：执行 `--start`、双击 GUI 后点“启动看门狗”，或重新登录（开机自启会执行 `--start`），
+都会先清除手动停止标记再启动。`--check` 会显示“手动停止: 是”。
 
 ## 构建
 
@@ -100,8 +130,8 @@ MuMuAlasWatchdog.exe
 MuMuAlasWatchdog.exe --gui
 
 # 后台守护
-MuMuAlasWatchdog.exe --start       # 无窗口后台启动，托盘出现图标
-MuMuAlasWatchdog.exe --stop        # 有序停止，会等当前重启操作结束
+MuMuAlasWatchdog.exe --start       # 后台启动（清除手动停止标记）
+MuMuAlasWatchdog.exe --stop        # 手动停止：结束守护+GUI，监督者不再自动拉起
 MuMuAlasWatchdog.exe --cli         # 前台 CLI 守护（控制台日志，调试用）
 
 # 状态与手动操作
@@ -123,8 +153,10 @@ MuMuAlasWatchdog.exe --config D:\path\config.yml
 
 - 看门狗运行时，`--restart-now` / `--restart-alas-now` 会写控制标记，由后台在主循环安全点执行；
   未运行时则由当前进程直接执行。
-- `--ensure` 是监督者内部命令：看门狗未运行则拉起，已运行则直接退出。
+- `--ensure` 是监督者内部命令：看门狗未运行则拉起，已运行则直接退出；需要以 HIGHEST 任务运行。
 - `--test-emulator INDEX` 要求看门狗已停止，避免抢占正在使用的实例。
+- 启动 GUI/守护/重启/安装监督者时若当前不是管理员，会自动请求 UAC；`--check`/`--stop` 不会。
+- 自动化调试可用环境变量 `MUW_NO_ELEVATE=1` 跳过提权（仅调试用途，生产环境不要设置）。
 
 ## 配置
 
@@ -151,11 +183,13 @@ MuMuAlasWatchdog.exe --config D:\path\config.yml
 ## 日志、状态与可观测性
 
 - `logs/watchdog_YYYYMMDD.log`：按天滚动，保留 14 天；
-- `status.json`：模拟器 / ADB / Alas 状态、看门狗自身 WS/Private/Handles/CPU、下次重启、上次重启结果；
+- `status.json`：模拟器 / ADB / Alas 状态、看门狗自身 WS/Private/Handles/CPU、是否管理员、
+  下次重启、上次重启结果；模拟器部分包含 `api_process_alive`（系统 API）与
+  `mumu_reported_process_started`（MuMu 自报，仅供参考）；
 - 每 `monitor.status_log_seconds` 输出一条状态日志，例如：
 
   ```text
-  [状态] 看门狗自身: WS 15.1 MB / Handles 174 / CPU 0.08% | 计划: 2026-10-31 06:21:04
+  [状态] 看门狗自身: WS 15.1 MB / Private 2.9 MB / Handles 174 / CPU 0.08% | 计划: 2026-11-06 02:29:19
   ```
 
 - `crash.log`：panic 时写入原因与调用栈（窗口化进程没有控制台，便于事后定位）；
@@ -223,22 +257,43 @@ F:\自动化脚本\
 回退方法：先 `MuMuAlasWatchdog.exe --stop` 停 Rust 看门狗，再到
 `F:\自动化脚本-python-legacy` 执行 `python -m mumu_alas_watchdog --start` 并重新安装自启。
 
-## 验证记录（2026-10-31）
+## 验证记录（2026-11-05）
 
 - `cargo test --release`：**20 项单元测试 + 7 项集成测试**全部通过；
 - `cargo build --release`：单文件窗口化 exe ≈ 9.2 MB；
-- 完整重启实测：关 Alas → 关 MuMu → 启 MuMu → ADB 恢复 → Win32 启动 Alas → 调度器自动开始，
-  用时约 40 秒，Alas 日志出现 `Start scheduler loop`；
+- 完整重启实测（2026-11-05）：关 Alas → 关 MuMu → 启 MuMu → ADB 恢复 → Win32 启动 Alas →
+  调度器自动开始，用时 **41 秒**；`launch` 返回 `{"errcode":0}`，模拟器提交内存由 7.45GB 回落到 6.56GB；
 - 托盘：`Shell_NotifyIconGetRect` 成功，图标位于通知区域；隐藏消息窗口 `IsWindowVisible=False`；
 - 关闭控制台 0.5 秒退出，后台守护与托盘图标保留；单击托盘可在数秒内重新打开控制台；
-- 守护进程空闲 CPU 0.08% 单核；MuMuManager 探测在 60 秒内 0 次；
+- 守护进程空闲 CPU 0.08% 单核；MuMuManager 探测在 60 秒内 0 次；自身 WS ≈15 MB / Private ≈2.9 MB；
+- **管理员权限**：守护进程日志 `[权限] 守护进程以管理员权限运行`；`status.json` 的
+  `watchdog.is_admin=true`；从守护托盘启动的 GUI 父进程 PID = 守护 PID（继承管理员令牌）；
+- **监督者 HIGHEST**：任务 XML 为 `<RunLevel>HighestAvailable</RunLevel>`，`--ensure` 后台拉起无 UAC；
+- **手动停止**：托盘退出/`--stop` 后守护与 GUI 全部退出（进程列表 0 个看门狗），
+  `manual_stop.flag` 保留，监督者 21:35 运行 `--ensure` 也未拉起；`--start` 后恢复正常；
+- **系统 API 状态**：`status.json` 中 `api_process_alive=true`，并与 `mumu_reported_process_started` 分开记录；
 - 监督者计划任务每 2 分钟执行 `--ensure`，Last Result 0；开机自启指向正式 exe。
+
+## 维护与故障排查
+
+- **看自己内存**：看日志 `[状态] 看门狗自身: WS … / Private … / Handles …`，正常应长期稳定在
+  WS 5~10MB、Private 2~3MB；若 Private/Handles 持续增长，请保留日志反馈。
+- **看模拟器内存**：看 `[状态] 模拟器: 工作集=XGB 提交=YGB`。模拟器提交内存会在两次重启间上涨，
+  属模拟器自身行为；可在 `config.yml` 设置 `health.mumu_memory_limit_gb`（如 9）提前触发重启。
+- **启动失败**：搜索 `[MuMu] launch 返回`、`[MuMu] 等待启动中`、`[MuMu] 执行硬恢复`。
+  若硬恢复后仍失败，请手动打开 MuMu 检查是否可启动（必要时重启系统或更新 MuMu）；
+  `last_cycle.error` 与日志会记录具体失败原因。
+- **重启风暴保护**：失败后会进入 30 分钟~1 小时冷却，冷却日志形如
+  `[计划] 重启失败，将在 … 重试；冷却期内不再由巡检自动触发`。
+- **托盘图标消失**：先确认后台看门狗是否在运行（`--check` 或任务管理器）；监督者任务每 2 分钟会拉起。
+- 日志保留 14 天，`crash.log` 保存 panic 调用栈。
 
 ## 注意
 
 1. 定时重启会中断当前 Alas 任务；手动玩游戏前请先 `--stop`（或托盘“退出看门狗”）；
 2. 看门狗、模拟器和 Alas 都依赖当前用户的交互桌面会话，**不要注册为 Windows 服务**；
-3. 开机自启和监督者任务只在当前用户登录后运行；
+3. 开机自启快捷方式会触发 UAC（自提权）；监督者任务是 HIGHEST，登录后可在后台无弹窗拉起；
 4. 首次在新机器运行前，请确认 `config.yml` 的 `paths.alas_root` / `paths.mumu_manager`；
 5. Windows 可能把新托盘图标收进“隐藏的图标”溢出区，可在任务栏设置中固定显示；
-6. 旧版本进程仍在运行时，先正常退出一次再启动新版，才能获得配置热重载等新能力。
+6. 旧版本进程仍在运行时，先正常退出一次再启动新版，才能获得配置热重载等新能力；
+7. “退出看门狗”是手动停止：监督者不会自动拉起，需 `--start` 或重新登录恢复。

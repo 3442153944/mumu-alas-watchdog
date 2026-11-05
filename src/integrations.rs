@@ -75,7 +75,7 @@ pub fn install_supervisor() -> Result<(), String> {
             "/TR",
             &command,
             "/RL",
-            "LIMITED",
+            "HIGHEST",
         ],
         std::time::Duration::from_secs(60),
     );
@@ -102,4 +102,34 @@ pub fn uninstall_supervisor() -> Result<(), String> {
 
 pub fn supervisor_installed() -> bool {
     crate::watchdog::supervisor_installed()
+}
+
+fn supervisor_is_highest() -> bool {
+    let result = util::run_cmd(
+        "schtasks",
+        &[
+            "/Query",
+            "/TN",
+            constants::SUPERVISOR_TASK_NAME,
+            "/XML",
+        ],
+        std::time::Duration::from_secs(20),
+    );
+    result.stdout.contains("<RunLevel>HighestAvailable</RunLevel>")
+        || result.stdout.contains("<RunLevel>Highest</RunLevel>")
+}
+
+/// 以管理员运行时，把旧的 LIMITED 监督任务升级为 HIGHEST，避免后台 `--ensure` 再触发 UAC。
+pub fn upgrade_supervisor_if_needed() {
+    if !crate::win32::is_admin() || !supervisor_installed() {
+        return;
+    }
+    if supervisor_is_highest() {
+        return;
+    }
+    log::warn!("[权限] 监督者计划任务不是最高权限，正在升级为 HIGHEST");
+    match install_supervisor() {
+        Ok(()) => log::info!("[权限] 监督者计划任务已升级为 HIGHEST，可在后台无弹窗拉起看门狗"),
+        Err(err) => log::warn!("[权限] 升级监督者计划任务失败: {err}"),
+    }
 }

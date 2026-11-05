@@ -83,3 +83,13 @@ pub fn flag_alas_restart() -> PathBuf {
 pub fn flag_stop() -> PathBuf {
     wd_dir().join("stop.flag")
 }
+
+/// 用户手动停止标记：存在时监督者 `--ensure` 不再自动拉起，直到执行 `--start`。
+pub fn manual_stop_flag() -> PathBuf {
+    wd_dir().join("manual_stop.flag")
+}
+
+/// 当前正在执行 `--stop` 的客户端 PID（守护清理其它看门狗进程时需排除它）。
+pub fn stop_requester_file() -> PathBuf {
+    wd_dir().join("stop_requester.pid")
+}

@@ -66,9 +66,52 @@ struct Cli {
     /// 内部使用：若看门狗未运行则拉起（监督者调用）
     #[arg(long, hide = true)]
     ensure: bool,
+    /// 内部使用：已尝试过 UAC 提权，避免重复循环
+    #[arg(long = "elevation-attempted", hide = true)]
+    elevation_attempted: bool,
     /// 配置文件路径
     #[arg(long, value_name = "PATH")]
     config: Option<PathBuf>,
+}
+
+fn needs_admin(cli: &Cli) -> bool {
+    if cli.elevation_attempted {
+        return true;
+    }
+    // 监督者任务本身应以 HIGHEST 运行；--ensure 不再触发 UAC，否则后台会反复弹窗。
+    if cli.ensure {
+        return false;
+    }
+    // 只读/停止/自启快捷方式操作不需要管理员权限。
+    if cli.check || cli.stop || cli.install_autostart || cli.uninstall_autostart {
+        return false;
+    }
+    true
+}
+
+/// 需要管理员权限时自动通过 UAC 重新启动自己；返回 Some(exit_code) 表示当前进程应结束。
+fn maybe_elevate(cli: &Cli) -> Option<i32> {
+    if !needs_admin(cli) || crate::win32::is_admin() {
+        return None;
+    }
+    if std::env::var("MUW_NO_ELEVATE").is_ok() {
+        return None;
+    }
+    if cli.elevation_attempted {
+        crate::win32::show_error(
+            "看门狗需要管理员权限才能完整结束 MuMu 进程并安装高权限监督任务。\n请右键程序选择“以管理员身份运行”。",
+        );
+        return Some(5);
+    }
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    args.push("--elevation-attempted".to_string());
+    match crate::win32::relaunch_as_admin(&args) {
+        Ok(()) => Some(0),
+        Err(err) => {
+            crate::win32::show_error(&format!("{err}\n请右键程序选择“以管理员身份运行”。"));
+            Some(5)
+        }
+    }
 }
 
 fn load_settings(config: &Option<PathBuf>) -> Result<Settings, String> {
@@ -104,6 +147,7 @@ fn spawn_daemon(config: &Option<PathBuf>) -> Result<u32, String> {
 }
 
 fn cmd_start(config: &Option<PathBuf>) -> Result<(), String> {
+    crate::watchdog::clear_manual_stop();
     if let Some(pid) = util::watcher_running_pid() {
         outln!("看门狗已经在运行（PID {pid}），无需重复启动");
         return Ok(());
@@ -116,6 +160,10 @@ fn cmd_start(config: &Option<PathBuf>) -> Result<(), String> {
 }
 
 fn cmd_ensure(config: &Option<PathBuf>) {
+    if crate::watchdog::manual_stop_requested() {
+        outln!("监督者: 检测到手动停止标记，跳过自动拉起（执行 --start 恢复）");
+        return;
+    }
     if util::watcher_running_pid().is_some() {
         return;
     }
@@ -126,21 +174,24 @@ fn cmd_ensure(config: &Option<PathBuf>) {
 }
 
 fn cmd_stop() -> Result<(), String> {
-    let Some(pid) = util::watcher_running_pid() else {
+    // 先记录 PID，再写停止标记：守护可能在标记写入后 1 秒内就退出并删除 pid 文件。
+    let running_pid = util::watcher_running_pid();
+    crate::watchdog::request_manual_shutdown_from_cli();
+    let Some(pid) = running_pid else {
         for path in [
             constants::pid_file(),
             constants::flag_stop(),
             constants::flag_full_restart(),
             constants::flag_alas_restart(),
+            constants::stop_requester_file(),
         ] {
             let _ = fs::remove_file(path);
         }
-        outln!("看门狗未在运行");
+        crate::watchdog::kill_other_watchdog_processes();
+        outln!("看门狗未在运行；已写入手动停止标记（监督者不会自动拉起）");
         return Ok(());
     };
-    fs::write(constants::flag_stop(), util::now_text())
-        .map_err(|err| format!("写入停止请求失败: {err}"))?;
-    outln!("已发送停止请求（PID {pid}），等待看门狗退出...");
+    outln!("已发送停止请求（PID {pid}），正在结束守护进程与 GUI...");
     let deadline = std::time::Instant::now() + Duration::from_secs(300);
     while std::time::Instant::now() < deadline {
         if !crate::win32::is_pid_alive(pid) {
@@ -153,15 +204,28 @@ fn cmd_stop() -> Result<(), String> {
         util::taskkill_tree(pid);
         std::thread::sleep(Duration::from_secs(1));
     }
+    // 守护退出前已负责结束 GUI；这里再兜底清理一次。
+    crate::watchdog::kill_other_watchdog_processes();
     for path in [
         constants::pid_file(),
         constants::flag_stop(),
         constants::flag_full_restart(),
         constants::flag_alas_restart(),
+        constants::stop_requester_file(),
     ] {
         let _ = fs::remove_file(path);
     }
-    outln!("看门狗已停止");
+    let remaining = crate::win32::list_processes()
+        .into_iter()
+        .filter(|entry| {
+            entry.name.eq_ignore_ascii_case("MuMuAlasWatchdog.exe")
+                && entry.pid != std::process::id()
+        })
+        .count();
+    if remaining > 0 {
+        outln!("警告：仍有 {remaining} 个看门狗进程未退出（可能需要管理员权限）");
+    }
+    outln!("看门狗已手动停止（监督者不会自动拉起；--start 可恢复）");
     Ok(())
 }
 
@@ -198,10 +262,10 @@ fn cmd_restart_alas_now(config: &Option<PathBuf>) -> Result<bool, String> {
     let settings = load_settings(config)?;
     init_logger(&settings);
     let mut watchdog = Watchdog::new(settings)?;
-    let emulator_ok = watchdog
-        .emulator
-        .info(None)
-        .map(|info| crate::emulator::Emulator::is_running(&info))
+    let info = watchdog.emulator.info(None).ok();
+    let emulator_ok = info
+        .as_ref()
+        .map(|info| watchdog.emulator.instance_running(info))
         .unwrap_or(false)
         && watchdog.emulator.adb_state() == "device";
     if !emulator_ok {
@@ -240,7 +304,7 @@ fn cmd_test_emulator(
     outln!("{}", "=".repeat(72));
     let result = (|| -> Result<(), String> {
         match emulator.info(None) {
-            Ok(info) if crate::emulator::Emulator::is_running(&info) => {
+            Ok(info) if emulator.instance_running(&info) => {
                 outln!("实例当前已在运行，跳过启动步骤");
             }
             _ => {
@@ -320,6 +384,9 @@ fn attach_console_if_needed() {
 pub fn run() -> i32 {
     attach_console_if_needed();
     let cli = Cli::parse();
+    if let Some(code) = maybe_elevate(&cli) {
+        return code;
+    }
 
     // 不依赖 config.yml 的命令
     if cli.install_autostart {
@@ -374,6 +441,12 @@ pub fn run() -> i32 {
         };
     }
     if cli.ensure {
+        if !crate::win32::is_admin() {
+            outln!(
+                "监督者任务当前不是管理员权限，无法拉起需要提权的看门狗；请以管理员身份重新执行 --install-supervisor"
+            );
+            return 1;
+        }
         cmd_ensure(&cli.config);
         return 0;
     }
