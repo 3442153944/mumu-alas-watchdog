@@ -27,6 +27,16 @@ fn interval_based_on_emulator_start() {
 }
 
 #[test]
+fn stale_emulator_start_never_schedules_past() {
+    let now = Local.with_ymd_and_hms(2026, 1, 1, 12, 0, 0).unwrap();
+    // 模拟“重启成功后启动时间没有刷新”的旧状态：10 小时前启动。
+    let stale = now - chrono::Duration::hours(10);
+    let next = compute_next_restart(now, &[], 6.0, Some(stale));
+    assert!(next > now, "下次重启不能是过去时间: {next}");
+    assert_eq!(next, now + chrono::Duration::hours(6));
+}
+
+#[test]
 fn startup_grace_pushes_imminent_restart() {
     let now = Local.with_ymd_and_hms(2026, 1, 1, 12, 0, 0).unwrap();
     let (next, graced) = apply_startup_grace(now + chrono::Duration::minutes(1), now, 10);

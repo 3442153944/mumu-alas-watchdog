@@ -328,9 +328,11 @@ unsafe fn show_menu(hwnd: HWND) {
     match command {
         MENU_OPEN_CONSOLE => open_console(),
         MENU_RESTART_ALL => {
+            let _ = crate::watchdog::reset_stop_markers();
             let _ = std::fs::write(constants::flag_full_restart(), util::now_text());
         }
         MENU_RESTART_ALAS => {
+            let _ = crate::watchdog::reset_stop_markers();
             let _ = std::fs::write(constants::flag_alas_restart(), util::now_text());
         }
         MENU_OPEN_LOGS => {

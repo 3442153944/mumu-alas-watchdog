@@ -51,11 +51,11 @@ impl GuiApp {
                     return "未运行".to_string();
                 }
                 format!(
-                    "运行中 · {} · PID {} · 内存 {}/{} GB · 已运行 {}",
+                    "运行中 · {} · PID {} · 前台内存 {}GB · 私有内存 {}GB · 已运行 {}",
                     self.status_text("/emulator/state", "?"),
                     self.status_text("/emulator/pid", "?"),
                     self.status_text("/emulator/working_set_gb", "?"),
-                    self.status_text("/emulator/commit_gb", "?"),
+                    self.status_text("/emulator/private_gb", "?"),
                     util::fmt_duration(
                         self.status
                             .pointer("/emulator/uptime_seconds")
@@ -94,7 +94,7 @@ impl GuiApp {
                 )
             }
             "self" => format!(
-                "WS {} MB / Private {} MB / Handles {} / CPU {}%（单核）",
+                "前台内存 {} MB / 私有内存 {} MB / 句柄 {} / CPU {}%（单核）",
                 self.status_text("/watchdog/self_working_set_mb", "?"),
                 self.status_text("/watchdog/self_private_mb", "?"),
                 self.status_text("/watchdog/self_handles", "?"),

@@ -8,7 +8,6 @@ use serde_yaml::Value as YamlValue;
 
 use crate::config::Settings;
 use crate::constants;
-use crate::emulator;
 use crate::util;
 use crate::win32;
 
@@ -182,22 +181,61 @@ fn serial_port(serial: &str) -> Option<u16> {
     serial.rsplit(':').next()?.trim().parse::<u16>().ok()
 }
 
+/// 通过 ADB 发现的 MuMu 实例：默认端口 16384 + index*32。
+fn adb_devices(adb_exe: &Path) -> Vec<(u32, String)> {
+    let result = util::run_cmd(
+        adb_exe,
+        &["devices"],
+        std::time::Duration::from_secs(20),
+    );
+    let mut found = Vec::new();
+    for line in result.combined().lines() {
+        let Some((serial, state)) = line.split_once('\t') else {
+            continue;
+        };
+        if !state.trim().eq_ignore_ascii_case("device") {
+            continue;
+        }
+        let Some(port) = serial_port(serial.trim()) else {
+            continue;
+        };
+        if port >= 16384 && (port - 16384) % 32 == 0 {
+            found.push((((port - 16384) / 32) as u32, serial.trim().to_string()));
+        }
+    }
+    found.sort_by_key(|(index, _)| *index);
+    found
+}
+
 fn detect_instance(
     configured: Option<u32>,
     serial_config: &str,
     emulator_name: &str,
-    manager: &Path,
-) -> (u32, Option<String>) {
+    adb_exe: &Path,
+) -> (u32, Option<String>, Option<String>) {
+    let devices = adb_devices(adb_exe);
     let mut index = configured;
-    let all_info = emulator::query_info_all(manager, std::time::Duration::from_secs(25));
+    let mut discovered_serial = index.and_then(|wanted| {
+        devices
+            .iter()
+            .find(|(item, _)| *item == wanted)
+            .map(|(_, serial)| serial.clone())
+    });
     if index.is_none() {
         if let Some(port) = serial_port(serial_config) {
-            for (key, item) in &all_info {
-                if item.get("adb_port").and_then(|value| value.as_u64()) == Some(port as u64) {
-                    index = key.parse::<u32>().ok();
-                    break;
-                }
+            if let Some((item, serial)) = devices
+                .iter()
+                .find(|(_, serial)| serial_port(serial) == Some(port))
+            {
+                index = Some(*item);
+                discovered_serial = Some(serial.clone());
             }
+        }
+    }
+    if index.is_none() {
+        if let Some((item, serial)) = devices.first() {
+            index = Some(*item);
+            discovered_serial = Some(serial.clone());
         }
     }
     if index.is_none() {
@@ -206,19 +244,18 @@ fn detect_instance(
         }
     }
     let instance = index.unwrap_or(0);
-    let instance_name = all_info
-        .get(&instance.to_string())
-        .and_then(|item| item.get("name"))
-        .and_then(|value| value.as_str())
-        .map(|text| text.to_string())
-        .or_else(|| {
-            if emulator_name.is_empty() {
-                None
-            } else {
-                Some(emulator_name.to_string())
-            }
-        });
-    (instance, instance_name)
+    if discovered_serial.is_none() {
+        discovered_serial = devices
+            .iter()
+            .find(|(item, _)| *item == instance)
+            .map(|(_, serial)| serial.clone());
+    }
+    let instance_name = if emulator_name.is_empty() {
+        None
+    } else {
+        Some(emulator_name.to_string())
+    };
+    (instance, instance_name, discovered_serial)
 }
 
 fn detect_adb(configured: &str, alas_root: &Path, deploy: Option<&YamlValue>) -> Result<PathBuf, String> {
@@ -312,18 +349,20 @@ pub fn detect_layout(settings: &Settings) -> Result<Layout, String> {
         .to_string();
 
     let mumu_manager = detect_mumu_manager(&settings.mumu_manager, &emulator_path)?;
-    let (instance, instance_name) = detect_instance(
+    let adb_exe = detect_adb(&settings.adb_exe, &alas_root, deploy.as_ref())?;
+    let (instance, instance_name, adb_serial) = detect_instance(
         settings.mumu_instance,
         &serial_config,
         &emulator_name,
-        &mumu_manager,
+        &adb_exe,
     );
-    let serial = if serial_config.is_empty() {
-        format!("127.0.0.1:{}", 16384 + instance * 32)
-    } else {
-        serial_config.clone()
-    };
-    let adb_exe = detect_adb(&settings.adb_exe, &alas_root, deploy.as_ref())?;
+    let serial = adb_serial.unwrap_or_else(|| {
+        if serial_config.is_empty() {
+            format!("127.0.0.1:{}", 16384 + instance * 32)
+        } else {
+            serial_config.clone()
+        }
+    });
 
     let webui_port = deploy
         .as_ref()

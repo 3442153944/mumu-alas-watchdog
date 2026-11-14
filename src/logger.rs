@@ -134,7 +134,7 @@ pub fn init(dir: &Path, level: &str, console: bool) {
     let _ = constants::APP_NAME;
 }
 
-/// 当前进程基础指标：(工作集 MB, 提交 MB, 句柄数)
+/// 当前进程基础指标：(前台内存 MB, 私有内存 MB, 句柄数)
 pub fn self_metrics() -> (f64, f64, u32) {
     let (working_set, private) = win32::self_memory();
     (

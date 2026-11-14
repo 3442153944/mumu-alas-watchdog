@@ -3,10 +3,11 @@
 use std::ffi::OsString;
 use std::os::windows::ffi::OsStringExt;
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Local, TimeZone};
 use windows_sys::Win32::Foundation::{
-    CloseHandle, FILETIME, HANDLE, INVALID_HANDLE_VALUE, WAIT_TIMEOUT,
+    BOOL, CloseHandle, FILETIME, HANDLE, HWND, INVALID_HANDLE_VALUE, LPARAM, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::System::Console::{AttachConsole, GetConsoleWindow, ATTACH_PARENT_PROCESS};
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
@@ -21,7 +22,8 @@ use windows_sys::Win32::System::Threading::{
 };
 use windows_sys::Win32::UI::Shell::{IsUserAnAdmin, ShellExecuteW};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    MessageBoxW, MB_ICONERROR, MB_OK, SW_SHOWNORMAL,
+    EnumWindows, GetWindowThreadProcessId, IsWindowVisible, MessageBoxW, ShowWindow, MB_ICONERROR,
+    MB_OK, SW_MINIMIZE, SW_SHOWMINIMIZED, SW_SHOWNORMAL,
 };
 
 const SYNCHRONIZE: u32 = 0x0010_0000;
@@ -105,7 +107,7 @@ pub fn console_available() -> bool {
     unsafe { !GetConsoleWindow().is_null() }
 }
 
-/// 当前进程 (工作集字节, 提交内存字节)。
+/// 当前进程 (前台内存/工作集字节, 私有内存字节)。
 pub fn self_memory() -> (u64, u64) {
     unsafe { memory_from_handle(GetCurrentProcess()).unwrap_or((0, 0)) }
 }
@@ -286,6 +288,116 @@ fn quote_arg(arg: &str) -> String {
     }
     quoted.push('"');
     quoted
+}
+
+/// 用 ShellExecuteW 以当前用户打开程序（等同 Explorer 双击快捷方式）。
+/// 不继承 CREATE_NO_WINDOW/DETACHED_PROCESS，GUI 程序能正常创建窗口和 mainnx 连接。
+pub fn shell_execute(
+    exe: &std::path::Path,
+    params: &[String],
+    cwd: Option<&std::path::Path>,
+) -> Result<(), String> {
+    shell_execute_with_show(exe, params, cwd, SW_SHOWNORMAL)
+}
+
+/// 同 shell_execute，但子进程窗口以“最小化”启动，避免抢前台。
+pub fn shell_execute_minimized(
+    exe: &std::path::Path,
+    params: &[String],
+    cwd: Option<&std::path::Path>,
+) -> Result<(), String> {
+    shell_execute_with_show(exe, params, cwd, SW_SHOWMINIMIZED)
+}
+
+fn shell_execute_with_show(
+    exe: &std::path::Path,
+    params: &[String],
+    cwd: Option<&std::path::Path>,
+    show_cmd: i32,
+) -> Result<(), String> {
+    let operation = wide_text("open");
+    let exe_wide = wide_text(&exe.to_string_lossy());
+    let joined = params
+        .iter()
+        .map(|arg| quote_arg(arg))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let params_wide = wide_text(&joined);
+    let cwd_wide = cwd.map(|dir| wide_text(&dir.to_string_lossy()));
+    let code = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            operation.as_ptr(),
+            exe_wide.as_ptr(),
+            params_wide.as_ptr(),
+            cwd_wide
+                .as_ref()
+                .map(|dir| dir.as_ptr())
+                .unwrap_or(std::ptr::null()),
+            show_cmd,
+        ) as isize
+    };
+    if code > 32 {
+        Ok(())
+    } else {
+        Err(format!(
+            "ShellExecute 启动失败（返回 {code}，{}）",
+            std::io::Error::last_os_error()
+        ))
+    }
+}
+
+/// 把指定进程的所有可见顶层窗口最小化。
+/// MuMu/Electron 会忽略 CREATE/SW_SHOWMINIMIZED，启动后需要再 ShowWindow(SW_MINIMIZE)。
+pub fn minimize_process_windows(pid: u32) -> usize {
+    struct Ctx {
+        pid: u32,
+        count: usize,
+    }
+    unsafe extern "system" fn callback(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let ctx = &mut *(lparam as *mut Ctx);
+        let mut window_pid = 0u32;
+        GetWindowThreadProcessId(hwnd, &mut window_pid);
+        if window_pid == ctx.pid && IsWindowVisible(hwnd) != 0 {
+            ShowWindow(hwnd, SW_MINIMIZE);
+            ctx.count += 1;
+        }
+        1
+    }
+    let mut ctx = Ctx { pid, count: 0 };
+    unsafe {
+        EnumWindows(Some(callback), &mut ctx as *mut Ctx as LPARAM);
+    }
+    ctx.count
+}
+
+/// 窗口可能比进程晚几秒才创建：在 timeout 内重试，直到至少最小化一个窗口。
+pub fn minimize_process_windows_retry(pid: u32, timeout: Duration) -> usize {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let count = minimize_process_windows(pid);
+        if count > 0 || Instant::now() >= deadline {
+            return count;
+        }
+        std::thread::sleep(Duration::from_millis(300));
+    }
+}
+
+/// 按进程名（可能有多个残留实例）持续重试，直到至少最小化一个可见窗口。
+pub fn minimize_windows_for_process_name(name: &str, timeout: Duration) -> usize {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let mut count = 0usize;
+        for entry in list_processes() {
+            if entry.name.eq_ignore_ascii_case(name) {
+                count += minimize_process_windows(entry.pid);
+            }
+        }
+        if count > 0 || Instant::now() >= deadline {
+            return count;
+        }
+        std::thread::sleep(Duration::from_millis(300));
+    }
 }
 
 /// 用 UAC 重新启动自己（runas），成功表示已交给系统提权。

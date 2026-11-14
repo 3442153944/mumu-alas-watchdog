@@ -29,7 +29,14 @@ pub fn compute_next_restart(
     }
     let interval_seconds = (interval_hours.max(0.1) * 3600.0) as i64;
     let base = emulator_start.unwrap_or(now);
-    base + Duration::seconds(interval_seconds)
+    let candidate = base + Duration::seconds(interval_seconds);
+    let min_future = now + Duration::seconds(60);
+    if candidate <= min_future {
+        // 模拟器启动时间过期（如重启后未及时刷新）时，绝不能返回过去时间，否则会立刻再次重启。
+        now + Duration::seconds(interval_seconds.max(60))
+    } else {
+        candidate
+    }
 }
 
 /// 启动宽限：若计划时间过近则顺延。返回 (时间, 是否顺延)。

@@ -16,6 +16,7 @@ pub mod logger;
 pub mod logwatch;
 pub mod output;
 pub mod schedule;
+pub mod screencheck;
 pub mod status;
 pub mod tray;
 pub mod util;

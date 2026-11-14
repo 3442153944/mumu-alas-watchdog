@@ -93,11 +93,28 @@ pub(super) fn field(ui: &mut egui::Ui, key: &str, value: &mut Value, default: &V
         } else {
             &["DEBUG", "INFO", "WARNING", "ERROR"]
         };
+        let label = |option: &str| -> &'static str {
+            if key == "launch_mode" {
+                match option {
+                    "electron" => "直接启动（electron）",
+                    "launcher" => "启动器（launcher）",
+                    _ => "未知方式",
+                }
+            } else {
+                match option {
+                    "DEBUG" => "调试（DEBUG）",
+                    "INFO" => "信息（INFO）",
+                    "WARNING" => "警告（WARNING）",
+                    "ERROR" => "错误（ERROR）",
+                    _ => "未知级别",
+                }
+            }
+        };
         egui::ComboBox::from_id_salt(key)
-            .selected_text(&text)
+            .selected_text(label(&text))
             .show_ui(ui, |ui| {
                 for option in options {
-                    ui.selectable_value(&mut text, (*option).into(), *option);
+                    ui.selectable_value(&mut text, (*option).into(), label(option));
                 }
             });
         *value = Value::String(text);
@@ -164,16 +181,24 @@ pub(super) fn field(ui: &mut egui::Ui, key: &str, value: &mut Value, default: &V
         });
     } else {
         let mut text = value.as_str().unwrap_or_default().to_owned();
+        // 内部值 auto 不直接显示成英文：输入框留空 + 中文提示，用户输入/选路径后再写回真实值。
+        let auto_mode = key != "dir" && text.eq_ignore_ascii_case("auto");
+        let mut display = if auto_mode { String::new() } else { text.clone() };
         ui.horizontal(|ui| {
             let button_width = 78.0;
             let count = if key == "dir" { 1.0 } else { 2.0 };
             let input_width = (ui.available_width()
                 - count * (button_width + ui.spacing().item_spacing.x))
                 .max(80.0);
-            ui.add_sized(
+            let response = ui.add_sized(
                 [input_width, 36.0],
-                egui::TextEdit::singleline(&mut text).desired_width(input_width),
+                egui::TextEdit::singleline(&mut display)
+                    .desired_width(input_width)
+                    .hint_text(if auto_mode { "自动识别" } else { "" }),
             );
+            if response.changed() {
+                text = display.clone();
+            }
             if ui
                 .add_sized([button_width, 36.0], egui::Button::new("选择…"))
                 .clicked()
@@ -194,6 +219,7 @@ pub(super) fn field(ui: &mut egui::Ui, key: &str, value: &mut Value, default: &V
                     .clicked()
             {
                 text = "auto".into();
+                display.clear();
             }
         });
         *value = Value::String(text);

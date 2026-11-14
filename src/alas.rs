@@ -169,13 +169,23 @@ impl Alas {
             return Err(format!("找不到 Alas 启动文件: {}", exe.display()));
         }
         log::info!(
-            "[Alas] 通过 Win32 CreateProcessW 启动 Alas（{}）: {}",
+            "[Alas] 通过 ShellExecuteW（最小化窗口）启动 Alas（{}）: {}",
             self.layout.launch_mode,
             exe.display()
         );
-        let pid = util::spawn_process(exe, &[], Some(&self.layout.alas_root), true, true, false)
+        crate::win32::shell_execute_minimized(&exe, &[], Some(&self.layout.alas_root))
             .map_err(|err| format!("启动 Alas 失败: {err}"))?;
-        log::info!("[Alas] 已创建进程，PID={pid}");
+        // ShellExecute 不返回 PID，等 Electron 主进程出现后再返回。
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let mut pid = 0u32;
+        while Instant::now() < deadline {
+            if let Some(found) = self.electron_main_pid() {
+                pid = found;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        log::info!("[Alas] 已创建进程（最小化），PID={pid}");
         Ok(pid)
     }
 
@@ -189,6 +199,10 @@ impl Alas {
             }
             if main_seen && self.webui_ok() {
                 log::info!("[Alas] WebUI 已就绪（端口 {}）", self.layout.webui_port);
+                let pid = self.electron_main_pid().unwrap_or(pid);
+                let count =
+                    crate::win32::minimize_process_windows_retry(pid, Duration::from_secs(10));
+                log::info!("[Alas] 已最小化 Alas 窗口 {count} 个");
                 return Ok(());
             }
             std::thread::sleep(Duration::from_secs(2));

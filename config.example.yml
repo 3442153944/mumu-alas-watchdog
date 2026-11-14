@@ -4,7 +4,8 @@
 # 首次运行会在同目录生成 config.yml（本文件的副本），然后读取 config.yml。
 # config.yml 已被 .gitignore 忽略，可以放心填写本机路径。
 # 修改后可在 GUI「配置」页保存并请求后台热重载，或重启看门狗后生效。
-# 路径建议使用正斜杠 / ；auto 表示自动识别。
+# 路径建议使用正斜杠 / ；“auto”是自动识别标记，需保留英文。
+# 下方中文说明对应英文键名；GUI「配置」页可直接修改。
 # ============================================================================
 
 paths:
@@ -45,7 +46,12 @@ health:
   check_interval_seconds: 60
   # ADB 连续失败多少次后触发完整重启。
   adb_fail_threshold: 3
-  # 模拟器进程提交内存超过该值提前重启；0 = 关闭。例如 10 表示 10 GB。
+  # ADB 截图存活检测：截图黑屏/失败，或游戏进程消失时触发完整重启。
+  screen_check: true
+  screen_check_interval_seconds: 60
+  screen_fail_threshold: 2
+  game_fail_threshold: 3
+  # 模拟器私有内存超过该值提前重启；填 0 关闭。例如 10 表示 10 GB。
   mumu_memory_limit_gb: 0
   # 模拟器意外退出时是否自动重启。
   restart_if_emulator_down: true
@@ -91,7 +97,7 @@ logging:
   dir: logs
   # 日志保留天数。
   keep_days: 14
-  # 日志级别: DEBUG / INFO / WARNING / ERROR。
+  # 日志级别：DEBUG（调试）/ INFO（信息）/ WARNING（警告）/ ERROR（错误）。
   level: INFO
 
 advanced:

@@ -1,9 +1,14 @@
-//! MuMu 模拟器控制：MuMuManager CLI、启停、ADB 连接等待。
+//! MuMu 模拟器控制。
+//!
+//! 状态判定完全以 Windows 系统 API（进程存在、映像路径、进程树、创建/内存信息）为准；
+//! MuMuManager 只用于发送 launch/shutdown/main 等控制命令，不采信它的运行状态字段。
+//! Android 就绪通过 ADB 连接确认。
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use chrono::{DateTime, Local};
 use serde_json::Value as Json;
 
 use crate::config::Settings;
@@ -20,18 +25,6 @@ pub struct Emulator {
     pub last_pid: Option<u32>,
 }
 
-pub fn query_info_all(manager: &Path, timeout: Duration) -> std::collections::HashMap<String, Json> {
-    let result = util::run_cmd(manager, &["info", "-v", "all"], timeout);
-    let text = result.combined();
-    if !text.trim_start().starts_with('{') {
-        return std::collections::HashMap::new();
-    }
-    match serde_json::from_str::<Json>(&text) {
-        Ok(Json::Object(map)) => map.into_iter().collect(),
-        _ => std::collections::HashMap::new(),
-    }
-}
-
 impl Emulator {
     pub fn new(settings: &Settings, layout: &Layout) -> Self {
         Emulator {
@@ -44,144 +37,88 @@ impl Emulator {
         }
     }
 
-    pub fn raw(&self, args: &[&str], timeout: Duration) -> Result<Json, String> {
+    /// 只作为“控制通道”：发送命令并记录返回，不解析/相信其中的状态字段。
+    fn control(&self, args: &[&str], timeout: Duration) -> Result<String, String> {
         let result = util::run_cmd(&self.manager, args, timeout);
         let text = result.combined();
+        let trimmed = text.trim().to_string();
         if result.timed_out {
             return Err(format!("MuMuManager 命令超时: {:?}", args));
-        }
-        let trimmed = text.trim();
-        if trimmed.starts_with('{') {
-            if let Ok(Json::Object(map)) = serde_json::from_str::<Json>(trimmed) {
-                let code = map
-                    .get("errcode")
-                    .or_else(|| map.get("error_code"))
-                    .and_then(|value| value.as_i64());
-                if let Some(code) = code {
-                    if code != 0 {
-                        return Err(format!("MuMuManager 返回错误: {trimmed}"));
-                    }
-                }
-                return Ok(Json::Object(map));
-            }
         }
         if result.rc != 0 {
             return Err(format!("MuMuManager 命令失败 rc={}: {}", result.rc, trimmed));
         }
-        Ok(Json::String(trimmed.to_string()))
-    }
-
-    pub fn info(&self, index: Option<u32>) -> Result<Json, String> {
-        let idx = index.unwrap_or(self.instance);
-        let data = self.raw(&["info", "-v", &idx.to_string()], Duration::from_secs(25))?;
-        if !data.is_object() || data.get("index").is_none() {
-            return Err(format!("无法解析 MuMu 实例 {idx} 的信息: {data}"));
+        // 即使返回 errcode 非 0 也只作为控制失败，不参与状态判断。
+        if trimmed.starts_with('{') {
+            if let Ok(Json::Object(map)) = serde_json::from_str::<Json>(&trimmed) {
+                let code = map
+                    .get("errcode")
+                    .or_else(|| map.get("error_code"))
+                    .and_then(|value| value.as_i64())
+                    .unwrap_or(0);
+                if code != 0 {
+                    return Err(format!("MuMuManager 返回错误: {trimmed}"));
+                }
+            }
         }
-        Ok(data)
+        Ok(trimmed)
     }
 
-    pub fn info_all(&self) -> std::collections::HashMap<String, Json> {
-        query_info_all(&self.manager, Duration::from_secs(25))
-    }
+    // ------------------------------------------------------------------
+    // 系统 API：唯一可信的实例/主程序状态来源
+    // ------------------------------------------------------------------
 
-    /// 通过系统 API 校验 pid 是否是本实例的 MuMuNxDevice 进程。
-    pub fn pid_is_instance_process(&self, pid: u32) -> bool {
-        if !win32::is_pid_alive(pid) {
-            return false;
-        }
-        let Some(exe) = win32::proc_exe(pid) else {
-            return false;
-        };
-        let is_device = exe
-            .file_name()
-            .and_then(|name| name.to_str())
-            .map(|name| name.eq_ignore_ascii_case("MuMuNxDevice.exe"))
-            .unwrap_or(false);
-        is_device && self.should_kill_instance("MuMuNxDevice.exe", Some(&exe))
-    }
-
-    pub fn instance_process_pids(&self) -> Vec<u32> {
+    /// 当前实例的 MuMuNxDevice 进程 PID（系统进程树）。
+    pub fn api_instance_pid(&self) -> Option<u32> {
         self.matching_processes(true)
             .into_iter()
+            .find(|(_, name, _)| name.eq_ignore_ascii_case("MuMuNxDevice.exe"))
             .map(|(pid, _, _)| pid)
-            .collect()
     }
 
-    /// 以 Windows 系统 API（进程存在 + 映像路径 + 进程树）判断实例是否运行。
-    /// MuMuManager 返回的 `is_process_started/is_android_started` 仅作参考，不能作为唯一依据。
-    pub fn instance_running(&self, info: &Json) -> bool {
-        if let Some(pid) = info
-            .get("pid")
-            .and_then(|value| value.as_u64())
-            .map(|pid| pid as u32)
-        {
-            if self.pid_is_instance_process(pid) {
-                return true;
-            }
-        }
-        !self.instance_process_pids().is_empty()
+    pub fn api_instance_alive(&self) -> bool {
+        self.api_instance_pid().is_some()
     }
 
-    pub fn refresh(&mut self) -> Result<Json, String> {
-        let info = self.info(None)?;
-        self.last_pid = info
-            .get("pid")
-            .and_then(|value| value.as_u64())
-            .map(|pid| pid as u32);
-        if let Some(port) = info.get("adb_port").and_then(|value| value.as_u64()) {
-            let host = info
-                .get("adb_host_ip")
-                .and_then(|value| value.as_str())
-                .unwrap_or("127.0.0.1");
-            self.serial = format!("{}:{}", host, port);
-        }
-        Ok(info)
+    pub fn api_instance_process_count(&self) -> usize {
+        self.matching_processes(true).len()
     }
 
-    pub fn adb(&self, args: &[&str], timeout: Duration) -> util::CmdResult {
-        util::run_cmd(&self.adb_exe, args, timeout)
+    pub fn api_main_pid(&self) -> Option<u32> {
+        win32::list_processes()
+            .iter()
+            .find(|entry| entry.name.eq_ignore_ascii_case("MuMuNxMain.exe"))
+            .map(|entry| entry.pid)
     }
 
-    pub fn adb_state(&self) -> String {
-        let result = self.adb(&["-s", &self.serial, "get-state"], Duration::from_secs(15));
-        let text = if result.stdout.trim().is_empty() {
-            result.stderr.trim().to_string()
-        } else {
-            result.stdout.trim().to_lowercase()
-        };
-        text.trim().to_lowercase()
+    pub fn api_main_alive(&self) -> bool {
+        self.api_main_pid().is_some()
     }
 
-    pub fn timed_adb_state(&self) -> (String, u128) {
-        let started = Instant::now();
-        let state = self.adb_state();
-        (state, started.elapsed().as_millis())
+    pub fn api_instance_start_time(&self) -> Option<DateTime<Local>> {
+        self.api_instance_pid().and_then(win32::proc_create_time)
     }
 
-    pub fn adb_shell(&self, args: &[&str], timeout: Duration) -> util::CmdResult {
-        let mut full: Vec<&str> = vec!["-s", &self.serial, "shell"];
-        full.extend_from_slice(args);
-        self.adb(&full, timeout)
+    pub fn api_instance_memory(&self) -> Option<(f64, f64)> {
+        let pid = self.api_instance_pid()?;
+        let (working_set, private) = win32::process_memory(pid)?;
+        Some((
+            working_set as f64 / 1024.0 / 1024.0 / 1024.0,
+            private as f64 / 1024.0 / 1024.0 / 1024.0,
+        ))
     }
 
-    pub fn kill_adb_server(&self) {
-        let result = self.adb(&["kill-server"], Duration::from_secs(30));
-        if result.timed_out || result.rc != 0 {
-            for entry in win32::list_processes() {
-                if !entry.name.eq_ignore_ascii_case("adb.exe") {
-                    continue;
-                }
-                if let Some(exe) = win32::proc_exe(entry.pid) {
-                    if util::same_path(&exe, &self.adb_exe) {
-                        util::taskkill_tree(entry.pid);
-                    }
-                }
-            }
-            std::thread::sleep(Duration::from_secs(1));
-        }
+    /// 把系统 API 的 pid/启动时间同步到缓存，供计划计算使用。
+    pub fn sync_api_state(&mut self) -> Option<u32> {
+        let pid = self.api_instance_pid();
+        self.last_pid = pid;
+        pid
     }
 
-    /// MuMu 安装根目录（MuMuManager 位于 <root>/nx_main/MuMuManager.exe）。
+    // ------------------------------------------------------------------
+    // 进程清理（按安装根目录 + 进程树，多轮）
+    // ------------------------------------------------------------------
+
     fn mumu_install_root(&self) -> Option<PathBuf> {
         self.manager
             .parent()
@@ -206,7 +143,7 @@ impl Emulator {
         if lower == "mumualaswatchdog.exe" {
             return false;
         }
-        // 远程控制服务保持运行，避免误停 Windows 服务；它不参与模拟器启动。
+        // 远程控制服务不参与模拟器启动，避免误停 Windows 服务。
         if matches!(
             lower.as_str(),
             "mumuremoteservice.exe" | "mumuremotebackend.exe" | "mumuremotehealthd.exe"
@@ -232,7 +169,6 @@ impl Emulator {
                 return true;
             }
         }
-        // MuMu 虚拟化组件装在独立目录：C:\Program Files\MuMuNxVbox\Hypervisor
         exe.to_string_lossy()
             .to_ascii_lowercase()
             .contains("\\mumunxvbox\\")
@@ -256,7 +192,7 @@ impl Emulator {
                 }
             })
             .collect();
-        // 递归展开所有后代进程：即使子进程不在 MuMu 目录、名字也不含 MuMu，也一并处理。
+        // 递归展开所有后代进程：子进程名字/目录不一定含 MuMu。
         loop {
             let mut added = false;
             for entry in &all {
@@ -277,20 +213,6 @@ impl Emulator {
             .collect()
     }
 
-    fn other_instances_running(&self) -> bool {
-        self.info_all().iter().any(|(key, info)| {
-            key.trim()
-                .parse::<u32>()
-                .map(|index| index != self.instance)
-                .unwrap_or(false)
-                && info
-                    .get("is_process_started")
-                    .and_then(|value| value.as_bool())
-                    .unwrap_or(false)
-        })
-    }
-
-    /// 结束当前实例相关进程（MuMuNxDevice、CefView、crashpad 等子进程），多轮防止漏网。
     fn kill_instance_leftovers(&self) -> usize {
         let mut total = 0;
         for round in 1..=3 {
@@ -327,13 +249,39 @@ impl Emulator {
         }
     }
 
-    /// 启动失败时的硬恢复：结束 MuMu 全部相关进程（含主程序、设备、CEF/崩溃上报等子进程），
-    /// 然后重新启动主程序，恢复其内部 RPC 服务。
+    fn instance_gone(&self) -> bool {
+        self.api_instance_pid().is_none() && self.matching_processes(true).is_empty()
+    }
+
+    fn wait_instance_gone(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if self.instance_gone() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_secs(2));
+        }
+        self.instance_gone()
+    }
+
+    // ------------------------------------------------------------------
+    // 主程序 / 启动 / 关闭
+    // ------------------------------------------------------------------
+
+    fn wait_main_alive(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if self.api_main_alive() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_secs(2));
+        }
+        self.api_main_alive()
+    }
+
+    /// 硬恢复：结束 MuMu 全部相关进程（含主程序、设备、CEF/crashpad 子进程），再启动主程序。
     pub fn force_restart_main(&self) -> Result<(), String> {
         log::warn!("[MuMu] 执行硬恢复：结束 MuMu 全部相关进程并重启主程序");
-        if self.other_instances_running() {
-            log::warn!("[MuMu] 检测到其它 MuMu 实例仍在运行，硬恢复会一并关闭");
-        }
         let mut total = 0;
         for round in 1..=4 {
             let processes = self.matching_processes(false);
@@ -354,9 +302,7 @@ impl Emulator {
             std::thread::sleep(Duration::from_secs(2));
         }
         log::warn!("[MuMu] 硬恢复共结束 {total} 个进程");
-        if !self.wait_matching_gone(false, Duration::from_secs(15)) {
-            log::warn!("[MuMu] 仍有 MuMu 进程未退出，继续尝试启动主程序");
-        }
+        let _ = self.wait_matching_gone(false, Duration::from_secs(15));
         let Some(main_exe) = self
             .manager
             .parent()
@@ -368,14 +314,218 @@ impl Emulator {
             return Err(format!("找不到 MuMu 主程序 {}", main_exe.display()));
         }
         std::thread::sleep(Duration::from_secs(3));
-        log::info!("[MuMu] 重新启动 MuMu 主程序: {}", main_exe.display());
-        util::spawn_process(&main_exe, &[], main_exe.parent(), false, true, false)
+        // 必须和桌面快捷方式一致：MuMuNxMain 需要 --from-shortcut 且不能 hidden/无窗口，
+        // 否则 mainnx 初始化失败并留下大量父进程已死的 MuMuNxMain 残留。
+        let main_args = vec!["--from-shortcut".to_string()];
+        log::info!(
+            "[MuMu] 重新启动 MuMu 主程序（ShellExecute + 快捷方式参数）: {} {}",
+            main_exe.display(),
+            main_args.join(" ")
+        );
+        crate::win32::shell_execute_minimized(&main_exe, &main_args, main_exe.parent())
             .map_err(|err| format!("启动 MuMu 主程序失败: {err}"))?;
-        if self.wait_manager_ready(Duration::from_secs(120)) {
-            log::info!("[MuMu] MuMu 主程序已恢复");
+        if self.wait_main_alive(Duration::from_secs(120)) {
+            log::info!("[MuMu] MuMu 主程序进程已恢复（系统 API）");
+            crate::win32::minimize_windows_for_process_name(
+                "MuMuNxMain.exe",
+                Duration::from_secs(10),
+            );
             Ok(())
         } else {
-            Err("重启 MuMu 主程序后控制接口仍不可用".to_string())
+            Err("重启后系统 API 仍找不到 MuMuNxMain 进程".to_string())
+        }
+    }
+
+    fn ensure_main_running(&self) -> Result<(), String> {
+        if self.api_main_alive() {
+            return Ok(());
+        }
+        log::warn!("[MuMu] 系统 API 未找到 MuMuNxMain，发送 main launch 并等待进程出现");
+        match self.control(&["main", "launch"], Duration::from_secs(60)) {
+            Ok(value) => log::info!("[MuMu] main launch 返回: {value}"),
+            Err(err) => log::warn!("[MuMu] main launch 失败: {err}"),
+        }
+        if self.wait_main_alive(Duration::from_secs(30)) {
+            crate::win32::minimize_windows_for_process_name(
+                "MuMuNxMain.exe",
+                Duration::from_secs(10),
+            );
+            return Ok(());
+        }
+        self.force_restart_main()
+    }
+
+    fn wait_started_by_api(&mut self, timeout: Duration) -> Result<u32, String> {
+        let deadline = Instant::now() + timeout;
+        let mut last_report = Instant::now() - Duration::from_secs(30);
+        while Instant::now() < deadline {
+            if let Some(pid) = self.api_instance_pid() {
+                self.last_pid = Some(pid);
+                log::info!("[MuMu] 系统 API 确认实例进程已出现 pid={pid}");
+                return Ok(pid);
+            }
+            if last_report.elapsed() >= Duration::from_secs(30) {
+                last_report = Instant::now();
+                log::info!("[MuMu] 等待系统进程出现中（不采信 MuMuManager 状态）...");
+            }
+            std::thread::sleep(Duration::from_secs(2));
+        }
+        Err(format!(
+            "等待系统 API 出现 MuMuNxDevice 进程超时（{} 秒）",
+            timeout.as_secs()
+        ))
+    }
+
+    pub fn launch(&mut self) -> Result<u32, String> {
+        self.ensure_main_running()?;
+        for attempt in 1..=3 {
+            if let Some(pid) = self.api_instance_pid() {
+                self.last_pid = Some(pid);
+                log::info!("[MuMu] 系统 API 确认实例已在运行 pid={pid}");
+                return Ok(pid);
+            }
+            if attempt >= 2 {
+                log::warn!(
+                    "[MuMu] 第 {attempt} 次启动前执行硬恢复（结束全部相关进程/重启主程序/重置 ADB）"
+                );
+                if let Err(err) = self.force_restart_main() {
+                    log::warn!("[MuMu] 硬恢复失败: {err}");
+                }
+                self.kill_adb_server();
+                std::thread::sleep(Duration::from_secs(3));
+                if let Err(err) = self.ensure_main_running() {
+                    log::warn!("[MuMu] 硬恢复后主程序仍异常: {err}");
+                }
+            }
+            log::info!("[MuMu] 发送 control launch（第 {attempt} 次）...");
+            match self.control(
+                &["control", "-v", &self.instance.to_string(), "launch"],
+                Duration::from_secs(120),
+            ) {
+                Ok(value) => log::info!("[MuMu] control launch 返回: {value}"),
+                Err(err) => log::warn!("[MuMu] control launch 命令失败: {err}"),
+            }
+            match self.wait_started_by_api(Duration::from_secs(self.settings.emulator_boot_timeout)) {
+                Ok(pid) => {
+                    std::thread::sleep(Duration::from_secs(5));
+                    let minimized =
+                        crate::win32::minimize_process_windows_retry(pid, Duration::from_secs(10));
+                    let main_minimized = crate::win32::minimize_windows_for_process_name(
+                        "MuMuNxMain.exe",
+                        Duration::from_secs(10),
+                    );
+                    log::info!(
+                        "[MuMu] 已最小化实例窗口 {minimized} 个、主程序窗口 {main_minimized} 个"
+                    );
+                    return Ok(pid);
+                }
+                Err(err) => {
+                    log::warn!("[MuMu] {err}");
+                    let _ = self.control(
+                        &["control", "-v", &self.instance.to_string(), "shutdown"],
+                        Duration::from_secs(60),
+                    );
+                    self.kill_instance_leftovers();
+                    let _ = self.wait_matching_gone(true, Duration::from_secs(15));
+                    std::thread::sleep(Duration::from_secs(3));
+                }
+            }
+        }
+        Err("MuMu 实例多次启动失败（系统 API 始终未出现 MuMuNxDevice 进程）".to_string())
+    }
+
+    pub fn shutdown(&mut self) -> Result<(), String> {
+        let pid = self.api_instance_pid();
+        if pid.is_none() && self.matching_processes(true).is_empty() {
+            log::info!("[MuMu] 系统 API 确认实例已是关闭状态");
+            self.last_pid = None;
+            return Ok(());
+        }
+        self.last_pid = pid;
+        log::info!(
+            "[MuMu] 关闭实例 {}（系统 API pid={:?}，实例进程数 {}）...",
+            self.instance,
+            pid,
+            self.matching_processes(true).len()
+        );
+        match self.control(
+            &["control", "-v", &self.instance.to_string(), "shutdown"],
+            Duration::from_secs(120),
+        ) {
+            Ok(value) => log::info!("[MuMu] control shutdown 返回: {value}"),
+            Err(err) => log::warn!("[MuMu] control shutdown 命令失败: {err}"),
+        }
+        if self.wait_instance_gone(Duration::from_secs(self.settings.emulator_shutdown_timeout)) {
+            log::info!("[MuMu] 系统 API 确认实例已关闭");
+            let killed = self.kill_instance_leftovers();
+            if killed > 0 {
+                log::warn!("[MuMu] 关闭后清理了 {killed} 个残留进程/子进程");
+            }
+            std::thread::sleep(Duration::from_secs(3));
+            return Ok(());
+        }
+        log::warn!("[MuMu] 超时后系统 API 仍看到实例进程，强制结束进程树");
+        for (pid, name, _) in self.matching_processes(true) {
+            log::warn!("[MuMu] taskkill {name} pid={pid}");
+            util::taskkill_tree(pid);
+        }
+        if self.wait_instance_gone(Duration::from_secs(30)) {
+            log::info!("[MuMu] 实例已被强制关闭（系统 API 确认）");
+            std::thread::sleep(Duration::from_secs(2));
+            return Ok(());
+        }
+        log::warn!("[MuMu] 仍无法关闭，执行硬恢复（结束全部 MuMu 进程并重启主程序）");
+        if let Err(err) = self.force_restart_main() {
+            log::warn!("[MuMu] 硬恢复失败: {err}");
+        }
+        std::thread::sleep(Duration::from_secs(3));
+        Ok(())
+    }
+
+    // ------------------------------------------------------------------
+    // ADB（Android 就绪校验）
+    // ------------------------------------------------------------------
+
+    pub fn adb(&self, args: &[&str], timeout: Duration) -> util::CmdResult {
+        util::run_cmd(&self.adb_exe, args, timeout)
+    }
+
+    pub fn adb_state(&self) -> String {
+        let result = self.adb(&["-s", &self.serial, "get-state"], Duration::from_secs(15));
+        let text = if result.stdout.trim().is_empty() {
+            result.stderr.trim().to_string()
+        } else {
+            result.stdout.trim().to_string()
+        };
+        text.trim().to_lowercase()
+    }
+
+    pub fn timed_adb_state(&self) -> (String, u128) {
+        let started = Instant::now();
+        let state = self.adb_state();
+        (state, started.elapsed().as_millis())
+    }
+
+    pub fn adb_shell(&self, args: &[&str], timeout: Duration) -> util::CmdResult {
+        let mut full: Vec<&str> = vec!["-s", &self.serial, "shell"];
+        full.extend_from_slice(args);
+        self.adb(&full, timeout)
+    }
+
+    pub fn kill_adb_server(&self) {
+        let result = self.adb(&["kill-server"], Duration::from_secs(30));
+        if result.timed_out || result.rc != 0 {
+            for entry in win32::list_processes() {
+                if !entry.name.eq_ignore_ascii_case("adb.exe") {
+                    continue;
+                }
+                if let Some(exe) = win32::proc_exe(entry.pid) {
+                    if util::same_path(&exe, &self.adb_exe) {
+                        util::taskkill_tree(entry.pid);
+                    }
+                }
+            }
+            std::thread::sleep(Duration::from_secs(1));
         }
     }
 
@@ -403,7 +553,6 @@ impl Emulator {
     }
 
     pub fn wait_adb_ready(&mut self) -> Result<(), String> {
-        if let Ok(_) = self.refresh() {}
         log::info!("[ADB] 等待连接恢复: {}", self.serial);
         if self.settings.kill_adb_server {
             log::info!("[ADB] 结束旧 adb server 以清除卡死连接");
@@ -425,12 +574,11 @@ impl Emulator {
             self.adb(&["disconnect", &self.serial], Duration::from_secs(15));
             std::thread::sleep(Duration::from_secs(3));
         }
-        log::warn!("[ADB] 常规连接失败，尝试通过 MuMuManager 连接");
-        let connect_result = self.raw(
+        log::warn!("[ADB] 常规连接失败，尝试 MuMuManager adb 控制通道");
+        match self.control(
             &["adb", "-v", &self.instance.to_string(), "-c", "connect"],
             Duration::from_secs(60),
-        );
-        match connect_result {
+        ) {
             Ok(value) => log::info!("[ADB] MuMuManager connect 返回: {value}"),
             Err(err) => log::warn!("[ADB] MuMuManager connect 失败: {err}"),
         }
@@ -443,249 +591,11 @@ impl Emulator {
         ))
     }
 
-    fn wait_manager_ready(&self, timeout: Duration) -> bool {
-        let deadline = Instant::now() + timeout;
-        while Instant::now() < deadline {
-            if self.info(None).is_ok() {
-                log::info!("[MuMu] 控制接口已恢复");
-                return true;
-            }
-            std::thread::sleep(Duration::from_secs(3));
-        }
-        false
-    }
-
-    pub fn ensure_manager(&self) -> Result<(), String> {
-        if self.info(None).is_ok() {
-            return Ok(());
-        }
-        log::warn!("[MuMu] 控制接口无响应，尝试启动 MuMu 主程序");
-        match self.raw(&["main", "launch"], Duration::from_secs(60)) {
-            Ok(value) => log::info!("[MuMu] main launch 返回: {value}"),
-            Err(err) => log::warn!("[MuMu] main launch 失败: {err}"),
-        }
-        if self.wait_manager_ready(Duration::from_secs(30)) {
-            return Ok(());
-        }
-        self.force_restart_main()
-    }
-
-    fn wait_stopped(&self, timeout: Duration, fallback_pid: Option<u32>) -> bool {
-        let deadline = Instant::now() + timeout;
-        while Instant::now() < deadline {
-            let api_alive = match self.info(None) {
-                Ok(info) => self.instance_running(&info),
-                Err(_) => false,
-            } || !self.instance_process_pids().is_empty()
-                || fallback_pid.map(win32::is_pid_alive).unwrap_or(false);
-            if !api_alive {
-                return true;
-            }
-            std::thread::sleep(Duration::from_secs(2));
-        }
-        false
-    }
-
-    pub fn shutdown(&mut self) -> Result<(), String> {
-        let info = match self.info(None) {
-            Ok(info) => info,
-            Err(_) => {
-                self.ensure_manager()?;
-                self.info(None)?
-            }
-        };
-        // 以系统 API 为准：即使 MuMuManager 声称已关闭，只要还有设备进程残留就继续清理。
-        if !self.instance_running(&info) && self.instance_process_pids().is_empty() {
-            log::info!("[MuMu] 系统 API 确认实例已是关闭状态");
-            let killed = self.kill_instance_leftovers();
-            if killed > 0 {
-                log::warn!("[MuMu] 关闭状态下仍发现 {killed} 个实例残留进程，已结束");
-                let _ = self.wait_matching_gone(true, Duration::from_secs(10));
-            }
-            return Ok(());
-        }
-        let pid = info
-            .get("pid")
-            .and_then(|value| value.as_u64())
-            .map(|pid| pid as u32)
-            .filter(|pid| self.pid_is_instance_process(*pid))
-            .or_else(|| self.instance_process_pids().first().copied());
-        self.last_pid = pid;
-        log::info!(
-            "[MuMu] 关闭实例 {}（{}，系统 API pid={:?}）...",
-            self.instance,
-            info.get("name").and_then(|value| value.as_str()).unwrap_or(""),
-            pid
-        );
-        let _ = self.raw(
-            &["control", "-v", &self.instance.to_string(), "shutdown"],
-            Duration::from_secs(120),
-        );
-        if self.wait_stopped(Duration::from_secs(self.settings.emulator_shutdown_timeout), pid) {
-            log::info!("[MuMu] 实例已关闭");
-            let killed = self.kill_instance_leftovers();
-            if killed > 0 {
-                log::warn!("[MuMu] 实例关闭后清理了 {killed} 个残留进程/子进程");
-            }
-            if !self.wait_matching_gone(true, Duration::from_secs(10)) {
-                log::warn!("[MuMu] 关闭后仍有实例进程未退出");
-            }
-            std::thread::sleep(Duration::from_secs(3));
-            return Ok(());
-        }
-        log::warn!("[MuMu] 未能正常关闭，尝试强制结束实例进程");
-        if let Some(pid) = pid {
-            util::taskkill_tree(pid);
-        }
-        if self.wait_stopped(Duration::from_secs(30), pid) {
-            log::info!("[MuMu] 实例已被强制关闭");
-            self.kill_instance_leftovers();
-            std::thread::sleep(Duration::from_secs(2));
-            return Ok(());
-        }
-        log::warn!("[MuMu] 仍然无法关闭，执行硬恢复（结束全部 MuMu 进程并重启主程序）");
-        if let Err(err) = self.force_restart_main() {
-            log::warn!("[MuMu] 硬恢复失败: {err}");
-        }
-        std::thread::sleep(Duration::from_secs(3));
-        Ok(())
-    }
-
-    pub fn wait_started(&self, timeout: Duration) -> Result<Json, String> {
-        let deadline = Instant::now() + timeout;
-        let mut last_report = Instant::now() - Duration::from_secs(30);
-        while Instant::now() < deadline {
-            if let Ok(info) = self.info(None) {
-                if self.instance_running(&info) {
-                    let state = info
-                        .get("player_state")
-                        .and_then(|value| value.as_str())
-                        .unwrap_or("");
-                    if state.is_empty() || state == "start_finished" {
-                        return Ok(info);
-                    }
-                    // 系统 API 已确认进程存在；MuMu 自报状态可能滞后甚至错误，用 ADB 复核。
-                    if self.adb_state() == "device" {
-                        log::info!(
-                            "[MuMu] 系统 API 确认实例存活且 ADB 为 device，忽略 MuMu 自报状态 state={state}"
-                        );
-                        return Ok(info);
-                    }
-                }
-                if last_report.elapsed() >= Duration::from_secs(30) {
-                    last_report = Instant::now();
-                    log::info!(
-                        "[MuMu] 等待启动中: 系统API存活={} MuMu自报 pid={} state={} process_started={} android_started={}",
-                        self.instance_running(&info),
-                        info.get("pid").and_then(|value| value.as_u64()).unwrap_or(0),
-                        info.get("player_state")
-                            .and_then(|value| value.as_str())
-                            .unwrap_or("?"),
-                        info.get("is_process_started")
-                            .and_then(|value| value.as_bool())
-                            .unwrap_or(false),
-                        info.get("is_android_started")
-                            .and_then(|value| value.as_bool())
-                            .unwrap_or(false)
-                    );
-                }
-                if let Some(code) = info.get("launch_err_code").and_then(|value| value.as_i64()) {
-                    if code != 0 {
-                        log::warn!(
-                            "[MuMu] 启动报错 {code}: {}",
-                            info.get("launch_err_msg")
-                                .and_then(|value| value.as_str())
-                                .unwrap_or("")
-                        );
-                    }
-                }
-            }
-            std::thread::sleep(Duration::from_secs(3));
-        }
-        // 超时后再次用系统 API 复核：MuMu 自报状态可能卡住，但进程实际仍在运行。
-        if let Ok(info) = self.info(None) {
-            if self.instance_running(&info) {
-                log::warn!(
-                    "[MuMu] 等待 MuMu 自报状态超时，但系统 API 显示实例进程仍在运行；交给 ADB 阶段继续确认"
-                );
-                return Ok(info);
-            }
-        }
-        Err(format!("等待 MuMu 实例启动超时（{} 秒）", timeout.as_secs()))
-    }
-
-    pub fn launch(&mut self) -> Result<Json, String> {
-        self.ensure_manager()?;
-        for attempt in 1..=3 {
-            if let Ok(info) = self.info(None) {
-                if self.instance_running(&info) {
-                    log::info!("[MuMu] 系统 API 确认实例已在运行");
-                    let _ = self.refresh();
-                    return Ok(info);
-                }
-            }
-            if attempt >= 2 {
-                log::warn!(
-                    "[MuMu] 第 {attempt} 次启动前执行硬恢复（清理残留进程/重启主程序/重置 ADB）"
-                );
-                if let Err(err) = self.force_restart_main() {
-                    log::warn!("[MuMu] 硬恢复失败: {err}");
-                }
-                self.kill_adb_server();
-                std::thread::sleep(Duration::from_secs(3));
-                if let Err(err) = self.ensure_manager() {
-                    log::warn!("[MuMu] 硬恢复后控制接口仍异常: {err}");
-                }
-            }
-            log::info!("[MuMu] 启动实例 {}（第 {attempt} 次）...", self.instance);
-            match self.raw(
-                &["control", "-v", &self.instance.to_string(), "launch"],
-                Duration::from_secs(120),
-            ) {
-                Ok(value) => log::info!("[MuMu] launch 返回: {value}"),
-                Err(err) => log::warn!("[MuMu] launch 命令失败: {err}"),
-            }
-            match self.wait_started(Duration::from_secs(self.settings.emulator_boot_timeout)) {
-                Ok(info) => {
-                    let _ = self.refresh();
-                    log::info!(
-                        "[MuMu] 实例启动完成，pid={}，adb={}",
-                        info.get("pid")
-                            .and_then(|value| value.as_u64())
-                            .map(|pid| pid.to_string())
-                            .unwrap_or_else(|| "?".to_string()),
-                        self.serial
-                    );
-                    std::thread::sleep(Duration::from_secs(5));
-                    return Ok(info);
-                }
-                Err(err) => {
-                    log::warn!("[MuMu] {err}");
-                    let _ = self.raw(
-                        &["control", "-v", &self.instance.to_string(), "shutdown"],
-                        Duration::from_secs(60),
-                    );
-                    self.kill_instance_leftovers();
-                    let _ = self.wait_matching_gone(true, Duration::from_secs(15));
-                    std::thread::sleep(Duration::from_secs(3));
-                }
-            }
-        }
-        Err("MuMu 实例多次启动失败（已尝试清理残留进程并重启主程序），请检查 MuMu 是否可手动启动".to_string())
-    }
-
-    pub fn emulator_start_time(&self) -> Option<chrono::DateTime<chrono::Local>> {
-        self.last_pid.and_then(win32::proc_create_time)
+    pub fn emulator_start_time(&self) -> Option<DateTime<Local>> {
+        self.api_instance_start_time()
     }
 
     pub fn memory_usage(&self) -> Option<(f64, f64)> {
-        let pid = self.last_pid?;
-        let (working_set, private) = win32::process_memory(pid)?;
-        Some((
-            working_set as f64 / 1024.0 / 1024.0 / 1024.0,
-            private as f64 / 1024.0 / 1024.0 / 1024.0,
-        ))
+        self.api_instance_memory()
     }
 }
-
-pub fn _type_hint(_: &Path) {}

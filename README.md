@@ -1,4 +1,4 @@
-# MuMu + Alas 自动重启看门狗（Rust + egui）
+﻿# MuMu + Alas 自动重启看门狗（Rust + egui）
 
 用 Rust + egui 编写的 Windows 无人值守守护工具，面向 **MuMu 模拟器 + AzurLaneAutoScript（Alas）**：
 按计划完成「关 Alas → 重启 MuMu 实例 → 等 ADB 恢复 → 启动 Alas → 自动开始游戏脚本」，
@@ -14,6 +14,8 @@
 - **计划重启**：每天固定时刻（如 04:00、16:00）或按间隔小时（默认 6 小时）；
 - **启动自愈**：启动时模拟器或 Alas 未运行会自动拉起；
 - **巡检自愈**：ADB 掉线、模拟器退出、Alas 进程/WebUI 丢失、任务长时间无日志、模拟器内存超限；
+- **ADB 实例发现**：用 `adb devices` 的 `127.0.0.1:16384 + index*32` 端口识别 MuMu 实例；
+- **截图存活检测**：ADB 截图判断黑屏/画面异常，并检查游戏包进程，巡检模拟器与游戏是否存活；
 - **托盘常驻**：后台守护无任务栏窗口，只有系统托盘图标和右键菜单，不是“完全隐身”；
 - **egui 控制台**：运行概览 / 配置 / 运行日志 / 外观 四个页面；
 - **GUI 内配置**：直接编辑 config.yml，保存后自动请求后台热重载；
@@ -39,7 +41,10 @@
 巡检（默认每 60 秒）：
 
 - ADB 状态与响应时间；
-- 模拟器进程存活、提交内存（可选上限）；
+- 模拟器进程存活、前台内存/私有内存（私有内存可设上限）；
+- **ADB 截图存活**（默认每 60 秒）：`screencap` + `pull` 取回 1280x720 截图，统计非黑屏比例和
+  平均亮度，黑屏/纯色画面连续 2 次触发完整重启；`pidof com.bilibili.azurlane` 等包名检测
+  游戏进程，连续 3 次未发现触发完整重启；`dumpsys window` 附带前台状态；
 - Alas Electron 主进程数、WebUI 可访问性；
 - 当前任务的最后日志时间（疑似卡死可触发完整重启）；
 - 失败保护：重启失败后按指数退避进入冷却（最长 30 分钟；连续失败 10 次后按 1 小时），
@@ -48,10 +53,13 @@
   （MuMuNxMain/MuMuNxDevice/MuMuNxService/MuMuNxSVC，以及 CefViewWing、crashpad_handler 等子进程；
   远程控制服务除外），重置 ADB，再重启 MuMu 主程序重试，并记录 `MuMuManager launch`
   的返回码与等待状态；无法结束的进程会记录“可能需要管理员权限”。
+- 重启成功后的计划保护：实例 PID/启动时间只从系统 API 读取，下次重启时间必须晚于当前时间
+  （至少 60 秒），防止“重启完成后计划时间仍是过去 → 立刻再次重启”的循环。
 - 自身资源超阈值时动态刷新监督者状态，确认监督者存在后才有序自退出。
 
-> MuMuManager 单次 `info` 查询实测消耗 100~220ms CPU，因此只在状态采集周期（默认 300 秒）
-> 或进程丢失时查询；平时的存活检查使用缓存的 PID，避免每分钟启动 MuMuManager。
+> MuMuManager 只作为 launch/shutdown/main 等控制命令通道，**不再用于判断实例是否运行**；
+> 运行状态来自 Windows 进程 API，Android/游戏状态来自 ADB 截图与游戏进程检测。
+> MuMuManager 命令单次实测消耗 100~220ms CPU，因此巡检不再周期调用它。
 
 ### 权限与状态判定
 
@@ -60,10 +68,11 @@
 - `--check`、`--stop`、自启快捷方式管理不需要管理员权限，不会弹 UAC。
 - 监督者计划任务以 **HIGHEST** 运行，后台 `--ensure` 拉起守护时无需 UAC；旧 LIMITED 任务会在
   管理员守护启动时自动升级。
-- 模拟器是否运行**以系统 API 为准**：用 `OpenProcess` + 进程映像路径 + 进程树判断
-  `MuMuNxDevice.exe` 及其子进程；MuMuManager 的 `is_process_started/is_android_started`
-  仅作为参考字段。启动等待时若系统 API 显示进程存活、ADB 已连接，会忽略 MuMu 自报的滞后状态。
-- 关闭/重启时同样用系统 API 复核，“MuMuManager 说已关闭”不会再作为唯一依据。
+- 模拟器实例发现用 **ADB**：`adb devices` 中 `127.0.0.1:16384 + index*32` 的端口对应实例编号，
+  不再调用 MuMuManager `info`；模拟器是否运行**以系统 API 为准**：用 `OpenProcess` + 进程映像路径
+  + 进程树判断 `MuMuNxDevice.exe` 及其子进程；
+- 关闭/重启时同样用系统 API 复核，MuMuManager 只负责接收 launch/shutdown 控制命令；
+- 模拟器画面与游戏存活用 **ADB 截图 + 游戏进程** 检测（见巡检与 `--probe-screen`）。
 
 ## 系统托盘与窗口行为
 
@@ -136,6 +145,7 @@ MuMuAlasWatchdog.exe --cli         # 前台 CLI 守护（控制台日志，调�
 
 # 状态与手动操作
 MuMuAlasWatchdog.exe --check
+MuMuAlasWatchdog.exe --probe-screen           # 立即做一次 ADB 截图 + 游戏存活检测
 MuMuAlasWatchdog.exe --restart-now
 MuMuAlasWatchdog.exe --restart-alas-now
 MuMuAlasWatchdog.exe --test-emulator 0                 # 实测指定实例启停，不影响 Alas
@@ -167,7 +177,7 @@ MuMuAlasWatchdog.exe --config D:\path\config.yml
 | `paths` | Alas 根目录、MuMuManager.exe、实例编号、adb.exe、启动方式（`auto` = 自动识别） |
 | `alas` | 需要恢复的 Alas 配置名（对应 `config/<名字>.json`） |
 | `schedule` | 固定重启时刻 / 间隔小时、启动立即重启、启动自愈、失败重试、首次宽限 |
-| `health` | 巡检间隔、ADB 失败阈值、模拟器内存上限、模拟器/Alas 退出自愈、任务卡死判定与冷却 |
+| `health` | 巡检间隔、ADB 失败阈值、**ADB 截图/游戏存活检测**、模拟器内存上限、模拟器/Alas 退出自愈、任务卡死判定与冷却 |
 | `timeouts` | 关闭/启动模拟器、ADB 就绪、Alas 启动、调度器启动超时 |
 | `process` | adb server 清理、`reloadalas` 自动开始、结束 Alas 等待时间 |
 | `monitor` | 状态日志间隔、status.json、自身内存/句柄/运行时长自重启阈值 |
@@ -183,13 +193,13 @@ MuMuAlasWatchdog.exe --config D:\path\config.yml
 ## 日志、状态与可观测性
 
 - `logs/watchdog_YYYYMMDD.log`：按天滚动，保留 14 天；
-- `status.json`：模拟器 / ADB / Alas 状态、看门狗自身 WS/Private/Handles/CPU、是否管理员、
-  下次重启、上次重启结果；模拟器部分包含 `api_process_alive`（系统 API）与
-  `mumu_reported_process_started`（MuMu 自报，仅供参考）；
+- `status.json`：模拟器 / ADB / Alas / 截图存活状态、看门狗自身前台内存/私有内存/句柄/CPU、是否管理员、
+  下次重启、上次重启结果；模拟器部分包含系统 API 的 `api_pid` / `process_count`，
+  截图部分包含 `screen_ok` / `game_ok` / 分辨率 / 非黑屏比例 / 平均亮度；
 - 每 `monitor.status_log_seconds` 输出一条状态日志，例如：
 
   ```text
-  [状态] 看门狗自身: WS 15.1 MB / Private 2.9 MB / Handles 174 / CPU 0.08% | 计划: 2026-11-06 02:29:19
+  [状态] 看门狗自身: 前台内存 15.1 MB / 私有内存 2.9 MB / 句柄 174 / CPU 0.08% | 计划: 2026-11-06 15:25:54
   ```
 
 - `crash.log`：panic 时写入原因与调用栈（窗口化进程没有控制台，便于事后定位）；
@@ -200,9 +210,10 @@ MuMuAlasWatchdog.exe --config D:\path\config.yml
 | 项目 | 实测 |
 | --- | ---: |
 | 守护进程空闲 CPU | 0.08% 单核（≈0.005% 整机 16 线程） |
-| 守护进程常驻内存 | WS ≈ 15 MB / Handles ≈ 174 |
+| 守护进程常驻内存 | 前台内存 ≈ 15 MB / 私有内存 ≈ 2.9 MB / 句柄 ≈ 174 |
 | GUI 可见时 CPU | ≈ 0.1% 单核（2 秒重绘一次） |
-| MuMuManager 探测频率 | 常态 60 秒内 0 次，仅 5 分钟状态采集或进程丢失时 |
+| MuMuManager 调用 | 仅 launch/shutdown/main 控制时调用；巡检不查询状态 |
+| ADB 截图存活检测 | 每 60 秒一次，截图+游戏进程检查约 1 秒 |
 | 完整重启耗时 | ≈ 40 秒 |
 
 ## GUI
@@ -257,34 +268,49 @@ F:\自动化脚本\
 回退方法：先 `MuMuAlasWatchdog.exe --stop` 停 Rust 看门狗，再到
 `F:\自动化脚本-python-legacy` 执行 `python -m mumu_alas_watchdog --start` 并重新安装自启。
 
-## 验证记录（2026-11-05）
+## 验证记录（2026-11-06）
 
-- `cargo test --release`：**20 项单元测试 + 7 项集成测试**全部通过；
+- `cargo test --release`：**20 项单元测试 + 9 项集成测试**全部通过
+  （含 `stale_emulator_start_never_schedules_past` 与单文件 ≤1000 行检查）；
 - `cargo build --release`：单文件窗口化 exe ≈ 9.2 MB；
+- **ADB 实例发现**：`adb devices` 识别 `127.0.0.1:16384` → 实例 0；
+- **截图存活检测**：`--probe-screen` 实测截图 **1280x720、非黑屏 99.9%、平均亮度 107.2**，
+  游戏 `com.bilibili.azurlane` pid 2043、前台 true；巡检每 60 秒输出
+  `[截图] 画面正常 1280x720 非黑屏 100.0% | 游戏 com.bilibili.azurlane pid=Some(2043) 前台=true`；
 - 完整重启实测（2026-11-05）：关 Alas → 关 MuMu → 启 MuMu → ADB 恢复 → Win32 启动 Alas →
-  调度器自动开始，用时 **41 秒**；`launch` 返回 `{"errcode":0}`，模拟器提交内存由 7.45GB 回落到 6.56GB；
+  调度器自动开始，用时 **41 秒**；`launch` 返回 `{"errcode":0}`，模拟器私有内存由 7.45GB 回落到 6.56GB；
 - 托盘：`Shell_NotifyIconGetRect` 成功，图标位于通知区域；隐藏消息窗口 `IsWindowVisible=False`；
 - 关闭控制台 0.5 秒退出，后台守护与托盘图标保留；单击托盘可在数秒内重新打开控制台；
-- 守护进程空闲 CPU 0.08% 单核；MuMuManager 探测在 60 秒内 0 次；自身 WS ≈15 MB / Private ≈2.9 MB；
+- 守护进程空闲 CPU 0.08% 单核；自身前台内存 ≈15 MB / 私有内存 ≈2.9 MB；
 - **管理员权限**：守护进程日志 `[权限] 守护进程以管理员权限运行`；`status.json` 的
   `watchdog.is_admin=true`；从守护托盘启动的 GUI 父进程 PID = 守护 PID（继承管理员令牌）；
 - **监督者 HIGHEST**：任务 XML 为 `<RunLevel>HighestAvailable</RunLevel>`，`--ensure` 后台拉起无 UAC；
 - **手动停止**：托盘退出/`--stop` 后守护与 GUI 全部退出（进程列表 0 个看门狗），
-  `manual_stop.flag` 保留，监督者 21:35 运行 `--ensure` 也未拉起；`--start` 后恢复正常；
-- **系统 API 状态**：`status.json` 中 `api_process_alive=true`，并与 `mumu_reported_process_started` 分开记录；
-- 监督者计划任务每 2 分钟执行 `--ensure`，Last Result 0；开机自启指向正式 exe。
+  `manual_stop.flag` 保留，监督者运行 `--ensure` 也未拉起；`--start` 后恢复正常；
+- **系统 API 状态**：`status.json` 中 `emulator.api_pid` / `api_process_alive` 来自进程 API，
+  `status.json` 不再包含 MuMuManager 自报状态字段；
+- 监督者计划任务每 2 分钟执行 `--ensure`，Last Result 0；开机自启指向正式 exe；
+- **单文件行数**：`watchdog.rs` 拆分为 `watchdog/{health,print,daemon,tests}.rs`，
+  所有源码/测试文件均 ≤1000 行，`tests/line_limit.rs` 自动回归。
 
 ## 维护与故障排查
 
-- **看自己内存**：看日志 `[状态] 看门狗自身: WS … / Private … / Handles …`，正常应长期稳定在
-  WS 5~10MB、Private 2~3MB；若 Private/Handles 持续增长，请保留日志反馈。
-- **看模拟器内存**：看 `[状态] 模拟器: 工作集=XGB 提交=YGB`。模拟器提交内存会在两次重启间上涨，
+- **看自己内存**：看日志 `[状态] 看门狗自身: 前台内存 … / 私有内存 … / 句柄 …`，正常应长期稳定在
+  前台内存 5~10MB、私有内存 2~3MB；若私有内存/句柄持续增长，请保留日志反馈。
+- **看模拟器内存**：看 `[状态] 模拟器: 前台内存=XGB 私有内存=YGB`。模拟器私有内存会在两次重启间上涨，
   属模拟器自身行为；可在 `config.yml` 设置 `health.mumu_memory_limit_gb`（如 9）提前触发重启。
 - **启动失败**：搜索 `[MuMu] launch 返回`、`[MuMu] 等待启动中`、`[MuMu] 执行硬恢复`。
   若硬恢复后仍失败，请手动打开 MuMu 检查是否可启动（必要时重启系统或更新 MuMu）；
   `last_cycle.error` 与日志会记录具体失败原因。
 - **重启风暴保护**：失败后会进入 30 分钟~1 小时冷却，冷却日志形如
   `[计划] 重启失败，将在 … 重试；冷却期内不再由巡检自动触发`。
+- **重启循环**：如果看到“成功 → 几秒后又开始完整重启”，检查日志中的
+  `下一次定时重启` 是否为未来时间、以及是否有 `模拟器启动时间校正为` 记录；
+  新版已强制把下次重启时间限制在未来（≥60 秒）。
+- **截图/游戏存活**：搜索 `[截图]`。正常为
+  `画面正常 1280x720 非黑屏 100.0% | 游戏 com.bilibili.azurlane pid=... 前台=true`；
+  黑屏连续 2 次或游戏进程连续 3 次未发现会触发完整重启，可用 `--probe-screen` 立即手测。
+  截图通过 `adb shell screencap` + `adb pull` 完成，可在 `health.screen_*` 调整阈值。
 - **托盘图标消失**：先确认后台看门狗是否在运行（`--check` 或任务管理器）；监督者任务每 2 分钟会拉起。
 - 日志保留 14 天，`crash.log` 保存 panic 调用栈。
 
@@ -296,4 +322,5 @@ F:\自动化脚本\
 4. 首次在新机器运行前，请确认 `config.yml` 的 `paths.alas_root` / `paths.mumu_manager`；
 5. Windows 可能把新托盘图标收进“隐藏的图标”溢出区，可在任务栏设置中固定显示；
 6. 旧版本进程仍在运行时，先正常退出一次再启动新版，才能获得配置热重载等新能力；
+7. **代码约束：单个 `.rs` 文件不得超过 1000 行**，`cargo test` 中的 `tests/line_limit.rs` 会自动检查。
 7. “退出看门狗”是手动停止：监督者不会自动拉起，需 `--start` 或重新登录恢复。

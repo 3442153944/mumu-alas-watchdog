@@ -39,6 +39,9 @@ struct Cli {
     /// 只读检查当前状态
     #[arg(long)]
     check: bool,
+    /// 立即做一次 ADB 截图 + 游戏存活检测
+    #[arg(long = "probe-screen")]
+    probe_screen: bool,
     /// 立即执行一次完整重启
     #[arg(long = "restart-now")]
     restart_now: bool,
@@ -83,7 +86,8 @@ fn needs_admin(cli: &Cli) -> bool {
         return false;
     }
     // 只读/停止/自启快捷方式操作不需要管理员权限。
-    if cli.check || cli.stop || cli.install_autostart || cli.uninstall_autostart {
+    if cli.check || cli.stop || cli.install_autostart || cli.uninstall_autostart || cli.probe_screen
+    {
         return false;
     }
     true
@@ -147,7 +151,7 @@ fn spawn_daemon(config: &Option<PathBuf>) -> Result<u32, String> {
 }
 
 fn cmd_start(config: &Option<PathBuf>) -> Result<(), String> {
-    crate::watchdog::clear_manual_stop();
+    crate::watchdog::reset_stop_markers();
     if let Some(pid) = util::watcher_running_pid() {
         outln!("看门狗已经在运行（PID {pid}），无需重复启动");
         return Ok(());
@@ -237,7 +241,33 @@ fn cmd_check(config: &Option<PathBuf>) -> Result<(), String> {
     Ok(())
 }
 
+fn cmd_probe_screen(config: &Option<PathBuf>) -> Result<(), String> {
+    let settings = load_settings(config)?;
+    init_logger(&settings);
+    let layout = crate::layout::detect_layout(&settings)?;
+    outln!("ADB 实例发现: {}（实例 {}）", layout.serial, layout.instance);
+    let checker = crate::screencheck::ScreenChecker::new(&layout);
+    let probe = checker.probe();
+    outln!("截图存活检测: {}", if probe.screen_ok { "正常" } else { "异常" });
+    outln!("  分辨率: {}x{}", probe.width, probe.height);
+    outln!(
+        "  非黑屏比例: {:.1}%，平均亮度: {:.1}",
+        probe.non_black_ratio * 100.0,
+        probe.mean_luma
+    );
+    outln!(
+        "  游戏: {}（package={:?} pid={:?} 前台={}）",
+        if probe.game_ok { "存活" } else { "未发现" },
+        probe.game_package,
+        probe.game_pid,
+        probe.foreground
+    );
+    outln!("  详情: {}", probe.detail);
+    Ok(())
+}
+
 fn cmd_restart_now(config: &Option<PathBuf>) -> Result<bool, String> {
+    crate::watchdog::reset_stop_markers();
     if util::watcher_running_pid().is_some() {
         fs::write(constants::flag_full_restart(), util::now_text())
             .map_err(|err| format!("写入重启请求失败: {err}"))?;
@@ -252,6 +282,7 @@ fn cmd_restart_now(config: &Option<PathBuf>) -> Result<bool, String> {
 }
 
 fn cmd_restart_alas_now(config: &Option<PathBuf>) -> Result<bool, String> {
+    crate::watchdog::reset_stop_markers();
     if util::watcher_running_pid().is_some() {
         fs::write(constants::flag_alas_restart(), util::now_text())
             .map_err(|err| format!("写入重启请求失败: {err}"))?;
@@ -262,14 +293,10 @@ fn cmd_restart_alas_now(config: &Option<PathBuf>) -> Result<bool, String> {
     let settings = load_settings(config)?;
     init_logger(&settings);
     let mut watchdog = Watchdog::new(settings)?;
-    let info = watchdog.emulator.info(None).ok();
-    let emulator_ok = info
-        .as_ref()
-        .map(|info| watchdog.emulator.instance_running(info))
-        .unwrap_or(false)
+    let emulator_ok = watchdog.emulator.api_instance_alive()
         && watchdog.emulator.adb_state() == "device";
     if !emulator_ok {
-        outln!("模拟器或 ADB 当前异常，改为执行完整重启");
+        outln!("系统 API 显示模拟器进程不存在或 ADB 异常，改为执行完整重启");
         return Ok(watchdog.run_full_cycle("命令行手动请求（模拟器/ADB 异常）"));
     }
     Ok(watchdog.restart_alas_only("命令行手动请求"))
@@ -298,34 +325,16 @@ fn cmd_test_emulator(
     let mut emulator = crate::emulator::Emulator::new(&settings, &layout);
     emulator.instance = index;
     emulator.serial = format!("127.0.0.1:{}", 16384 + index * 32);
-    settings.kill_adb_server;
     outln!("{}", "=".repeat(72));
     outln!("模拟器控制实测：实例 {index}（不会动 Alas）");
     outln!("{}", "=".repeat(72));
     let result = (|| -> Result<(), String> {
-        match emulator.info(None) {
-            Ok(info) if emulator.instance_running(&info) => {
-                outln!("实例当前已在运行，跳过启动步骤");
-            }
-            _ => {
-                outln!("启动实例 ...");
-                let info = emulator.launch()?;
-                outln!(
-                    "启动完成: name={} pid={} adb_port={} state={}",
-                    info.get("name")
-                        .and_then(|value| value.as_str())
-                        .unwrap_or("?"),
-                    info.get("pid")
-                        .and_then(|value| value.as_u64())
-                        .unwrap_or(0),
-                    info.get("adb_port")
-                        .and_then(|value| value.as_u64())
-                        .unwrap_or(0),
-                    info.get("player_state")
-                        .and_then(|value| value.as_str())
-                        .unwrap_or("?")
-                );
-            }
+        if let Some(pid) = emulator.api_instance_pid() {
+            outln!("系统 API 确认实例当前已在运行 pid={pid}，跳过启动步骤");
+        } else {
+            outln!("启动实例（状态只看系统 API）...");
+            let pid = emulator.launch()?;
+            outln!("启动完成: 系统 API pid={pid}");
         }
         emulator.wait_adb_ready()?;
         outln!("ADB 正常: {}", emulator.serial);
@@ -474,6 +483,15 @@ pub fn run() -> i32 {
             Ok(()) => 0,
             Err(err) => {
                 outln!("检查失败: {err}");
+                1
+            }
+        };
+    }
+    if cli.probe_screen {
+        return match cmd_probe_screen(&cli.config) {
+            Ok(()) => 0,
+            Err(err) => {
+                outln!("截图检测失败: {err}");
                 1
             }
         };

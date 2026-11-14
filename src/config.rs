@@ -31,6 +31,11 @@ pub struct Settings {
 
     pub check_interval: u64,
     pub adb_fail_threshold: u32,
+    /// ADB 截图存活检测（模拟器画面 + 游戏进程）。
+    pub screen_check: bool,
+    pub screen_check_interval_seconds: u64,
+    pub screen_fail_threshold: u32,
+    pub game_fail_threshold: u32,
     pub mumu_memory_limit_gb: f64,
     pub restart_if_emulator_down: bool,
     pub restart_alas_if_closed: bool,
@@ -238,6 +243,22 @@ impl Settings {
                 .max(20),
             adb_fail_threshold: as_u64(mapping_get(&raw, &["health", "adb_fail_threshold"]), 3)
                 .max(2) as u32,
+            screen_check: as_bool(mapping_get(&raw, &["health", "screen_check"]), true),
+            screen_check_interval_seconds: as_u64(
+                mapping_get(&raw, &["health", "screen_check_interval_seconds"]),
+                60,
+            )
+            .max(20),
+            screen_fail_threshold: as_u64(
+                mapping_get(&raw, &["health", "screen_fail_threshold"]),
+                2,
+            )
+            .max(1) as u32,
+            game_fail_threshold: as_u64(
+                mapping_get(&raw, &["health", "game_fail_threshold"]),
+                3,
+            )
+            .max(1) as u32,
             mumu_memory_limit_gb: as_f64(
                 mapping_get(&raw, &["health", "mumu_memory_limit_gb"]),
                 0.0,

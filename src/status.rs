@@ -10,7 +10,6 @@ use crate::layout::Layout;
 use crate::logger;
 use crate::logwatch::LogWatcher;
 use crate::util;
-use crate::win32;
 
 pub fn build_status(
     settings: &Settings,
@@ -45,48 +44,38 @@ pub fn build_status(
         "alas": {},
     });
 
-    match emulator.info(None) {
-        Ok(info) => {
-            let reported_pid = info.get("pid").and_then(|value| value.as_u64());
-            // 进程存活/内存/启动时间全部以系统 API 为准，不信任 MuMuManager 自报字段。
-            let api_alive = emulator.instance_running(&info);
-            let pid = reported_pid.filter(|pid| emulator.pid_is_instance_process(*pid as u32));
-            let (working_set_gb, commit_gb) = pid
-                .and_then(|pid| win32::process_memory(pid as u32))
-                .map(|(working_set, private)| {
-                    (
-                        (working_set as f64 / 1024.0 / 1024.0 / 1024.0 * 100.0).round() / 100.0,
-                        (private as f64 / 1024.0 / 1024.0 / 1024.0 * 100.0).round() / 100.0,
-                    )
-                })
-                .unwrap_or((0.0, 0.0));
-            let started_at = pid
-                .and_then(|pid| win32::proc_create_time(pid as u32))
-                .map(|time| time.format("%Y-%m-%d %H:%M:%S").to_string());
-            let uptime_seconds = pid
-                .and_then(|pid| win32::proc_create_time(pid as u32))
-                .map(|time| (Local::now() - time).num_seconds().max(0))
-                .unwrap_or(0);
-            status["emulator"] = json!({
-                "name": info.get("name"),
-                "index": info.get("index"),
-                "state": info.get("player_state"),
-                "is_process_started": api_alive,
-                "api_process_alive": api_alive,
-                "mumu_reported_process_started": info.get("is_process_started").and_then(|value| value.as_bool()).unwrap_or(false),
-                "is_android_started": info.get("is_android_started").and_then(|value| value.as_bool()).unwrap_or(false) && api_alive,
-                "pid": pid.or(reported_pid),
-                "adb_port": info.get("adb_port"),
-                "working_set_gb": working_set_gb,
-                "commit_gb": commit_gb,
-                "started_at": started_at,
-                "uptime_seconds": uptime_seconds,
-            });
-        }
-        Err(err) => {
-            status["emulator"] = json!({"error": err});
-        }
-    }
+    // 实例状态只来自系统 API；MuMuManager 不参与状态判断。
+    let api_pid = emulator.api_instance_pid();
+    let api_alive = api_pid.is_some();
+    let (working_set_gb, private_gb) = emulator
+        .api_instance_memory()
+        .map(|(working_set, private)| {
+            (
+                (working_set * 100.0).round() / 100.0,
+                (private * 100.0).round() / 100.0,
+            )
+        })
+        .unwrap_or((0.0, 0.0));
+    let started_at = emulator
+        .api_instance_start_time()
+        .map(|time| time.format("%Y-%m-%d %H:%M:%S").to_string());
+    let uptime_seconds = emulator
+        .api_instance_start_time()
+        .map(|time| (Local::now() - time).num_seconds().max(0))
+        .unwrap_or(0);
+    status["emulator"] = json!({
+        "index": emulator.instance,
+        "state": if api_alive { "running" } else { "stopped" },
+        "is_process_started": api_alive,
+        "api_process_alive": api_alive,
+        "api_pid": api_pid,
+        "pid": api_pid,
+        "process_count": emulator.api_instance_process_count(),
+        "working_set_gb": working_set_gb,
+        "private_gb": private_gb,
+        "started_at": started_at,
+        "uptime_seconds": uptime_seconds,
+    });
 
     let (adb_state, adb_ms) = emulator.timed_adb_state();
     status["adb"] = json!({
@@ -125,7 +114,7 @@ pub fn format_lines(status: &Json, next_restart: Option<DateTime<Local>>) -> Vec
         lines.push(format!("[状态] 模拟器查询失败: {error}"));
     } else {
         lines.push(format!(
-            "[状态] 模拟器: state={} pid={} 工作集={}GB 提交={}GB 已运行={}",
+            "[状态] 模拟器: state={} pid={} 前台内存={}GB 私有内存={}GB 已运行={}",
             emulator
                 .get("state")
                 .and_then(|value| value.as_str())
@@ -140,7 +129,7 @@ pub fn format_lines(status: &Json, next_restart: Option<DateTime<Local>>) -> Vec
                 .and_then(|value| value.as_f64())
                 .unwrap_or(0.0),
             emulator
-                .get("commit_gb")
+                .get("private_gb")
                 .and_then(|value| value.as_f64())
                 .unwrap_or(0.0),
             util::fmt_duration(
@@ -175,6 +164,51 @@ pub fn format_lines(status: &Json, next_restart: Option<DateTime<Local>>) -> Vec
             .and_then(|value| value.as_u64())
             .unwrap_or(0),
     ));
+    if let Some(screen) = status.get("screen") {
+        lines.push(format!(
+            "[状态] 截图存活: 画面{}（{}x{}，非黑屏 {}%，亮度 {}） | 游戏{} {}",
+            if screen
+                .get("screen_ok")
+                .and_then(|value| value.as_bool())
+                .unwrap_or(false)
+            {
+                "正常"
+            } else {
+                "异常"
+            },
+            screen
+                .get("width")
+                .and_then(|value| value.as_u64())
+                .unwrap_or(0),
+            screen
+                .get("height")
+                .and_then(|value| value.as_u64())
+                .unwrap_or(0),
+            screen
+                .get("non_black_ratio")
+                .and_then(|value| value.as_f64())
+                .map(|ratio| (ratio * 100.0).round())
+                .unwrap_or(0.0),
+            screen
+                .get("mean_luma")
+                .and_then(|value| value.as_f64())
+                .unwrap_or(0.0),
+            if screen
+                .get("game_ok")
+                .and_then(|value| value.as_bool())
+                .unwrap_or(false)
+            {
+                "存活"
+            } else {
+                "未发现"
+            },
+            screen
+                .get("game_package")
+                .and_then(|value| value.as_str())
+                .map(|pkg| format!("({pkg})"))
+                .unwrap_or_default(),
+        ));
+    }
     let task = alas
         .get("current_task")
         .and_then(|value| value.as_str())
@@ -214,7 +248,7 @@ pub fn format_lines(status: &Json, next_restart: Option<DateTime<Local>>) -> Vec
         .map(|pct| format!(" / CPU {pct:.2}%"))
         .unwrap_or_default();
     lines.push(format!(
-        "[状态] 看门狗自身: WS {self_ws:.1} MB / Private {self_private:.1} MB / Handles {self_handles}{cpu_text} | 计划: {}",
+        "[状态] 看门狗自身: 前台内存 {self_ws:.1} MB / 私有内存 {self_private:.1} MB / 句柄 {self_handles}{cpu_text} | 计划: {}",
         next_restart
             .map(|time| time.format("%Y-%m-%d %H:%M:%S").to_string())
             .unwrap_or_else(|| "尚未安排".to_string())
