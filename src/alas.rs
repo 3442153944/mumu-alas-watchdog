@@ -36,10 +36,40 @@ impl Alas {
     }
 
     pub fn electron_process_count(&self) -> usize {
+        if self.layout.launch_mode == "webui" {
+            return self.webui_python_processes().len();
+        }
         self.electron_processes().len()
     }
 
+    fn webui_python_processes(&self) -> Vec<(u32, u32, PathBuf)> {
+        let mut result = Vec::new();
+        for entry in win32::list_processes() {
+            let lower = entry.name.to_ascii_lowercase();
+            if lower != "python.exe" && lower != "pythonw.exe" {
+                continue;
+            }
+            let Some(exe) = win32::proc_exe(entry.pid) else {
+                continue;
+            };
+            if util::same_path(&exe, &self.layout.toolkit_python) {
+                result.push((entry.pid, entry.ppid, exe));
+            }
+        }
+        result
+    }
+
     pub fn electron_main_pid(&self) -> Option<u32> {
+        if self.layout.launch_mode == "webui" {
+            let processes = self.webui_python_processes();
+            let pids: std::collections::HashSet<u32> =
+                processes.iter().map(|(pid, _, _)| *pid).collect();
+            return processes
+                .iter()
+                .find(|(_, ppid, _)| !pids.contains(ppid))
+                .map(|(pid, _, _)| *pid)
+                .or_else(|| processes.first().map(|(pid, _, _)| *pid));
+        }
         let processes = self.electron_processes();
         let pids: std::collections::HashSet<u32> = processes.iter().map(|(pid, _, _)| *pid).collect();
         processes
@@ -164,6 +194,37 @@ impl Alas {
     }
 
     pub fn start(&self) -> Result<u32, String> {
+        if self.layout.launch_mode == "webui" {
+            let python = &self.layout.toolkit_python;
+            let gui = self.layout.alas_root.join("gui.py");
+            if !python.exists() {
+                return Err(format!("找不到 Alas Python: {}", python.display()));
+            }
+            if !gui.exists() {
+                return Err(format!("找不到 Alas WebUI 入口: {}", gui.display()));
+            }
+            let mut args = vec![gui.to_string_lossy().to_string()];
+            if !self.layout.configs.is_empty() {
+                args.push("--run".to_string());
+                args.extend(self.layout.configs.iter().cloned());
+            }
+            log::info!(
+                "[Alas] WebUI（headless）启动: {} {}",
+                python.display(),
+                args.join(" ")
+            );
+            let pid = util::spawn_process(
+                python,
+                &args,
+                Some(&self.layout.alas_root),
+                false,
+                true,
+                false,
+            )
+            .map_err(|err| format!("启动 Alas WebUI 失败: {err}"))?;
+            log::info!("[Alas] WebUI 进程已创建 PID={pid}（无 Electron 窗口）");
+            return Ok(pid);
+        }
         let exe = self.layout.launch_exe();
         if !exe.exists() {
             return Err(format!("找不到 Alas 启动文件: {}", exe.display()));
@@ -199,10 +260,16 @@ impl Alas {
             }
             if main_seen && self.webui_ok() {
                 log::info!("[Alas] WebUI 已就绪（端口 {}）", self.layout.webui_port);
-                let pid = self.electron_main_pid().unwrap_or(pid);
-                let count =
-                    crate::win32::minimize_process_windows_retry(pid, Duration::from_secs(10));
-                log::info!("[Alas] 已最小化 Alas 窗口 {count} 个");
+                if self.layout.launch_mode == "minimize" {
+                    let pid = self.electron_main_pid().unwrap_or(pid);
+                    let count = crate::win32::minimize_process_windows_retry(
+                        pid,
+                        Duration::from_secs(10),
+                    );
+                    log::info!("[Alas] 已最小化 Alas 窗口 {count} 个");
+                } else {
+                    log::info!("[Alas] 启动模式 {}，保留窗口状态", self.layout.launch_mode);
+                }
                 return Ok(());
             }
             std::thread::sleep(Duration::from_secs(2));

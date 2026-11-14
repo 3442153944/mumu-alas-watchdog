@@ -18,6 +18,11 @@ impl GuiApp {
                 if ui.button("只重启 Alas").clicked() {
                     self.spawn_self(&["--restart-alas-now"], "只重启 Alas");
                 }
+                if self.settings.launch_mode == "webui"
+                    && ui.button("打开 Alas 配置页面").clicked()
+                {
+                    self.open_alas_webui();
+                }
             });
             ui.add_space(14.0);
             for (title, key) in [
@@ -62,5 +67,19 @@ impl GuiApp {
                 });
             });
         });
+    }
+
+    fn open_alas_webui(&mut self) {
+        let port = self.status["alas"]["webui_port"]
+            .as_u64()
+            .unwrap_or(22267);
+        let url = format!("http://127.0.0.1:{port}");
+        match std::process::Command::new("cmd")
+            .args(["/C", "start", "", &url])
+            .spawn()
+        {
+            Ok(_) => self.message = format!("已在默认浏览器打开 {url}"),
+            Err(err) => self.message = format!("打开浏览器失败：{err}"),
+        }
     }
 }

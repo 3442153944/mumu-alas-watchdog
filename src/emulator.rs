@@ -407,16 +407,13 @@ impl Emulator {
             }
             match self.wait_started_by_api(Duration::from_secs(self.settings.emulator_boot_timeout)) {
                 Ok(pid) => {
+                    if self.settings.focus_mode == crate::focus_guard::FocusMode::HideWindow {
+                        if let Err(err) = self.hide_window() {
+                            log::warn!("[MuMu] hide_window 失败，回落到最小化: {err}");
+                        }
+                    }
                     std::thread::sleep(Duration::from_secs(5));
-                    let minimized =
-                        crate::win32::minimize_process_windows_retry(pid, Duration::from_secs(10));
-                    let main_minimized = crate::win32::minimize_windows_for_process_name(
-                        "MuMuNxMain.exe",
-                        Duration::from_secs(10),
-                    );
-                    log::info!(
-                        "[MuMu] 已最小化实例窗口 {minimized} 个、主程序窗口 {main_minimized} 个"
-                    );
+                    // 最小化交给 FocusGuard：等 ADB/UI 就绪后再做，避免 UI 加载一半就被最小化。
                     return Ok(pid);
                 }
                 Err(err) => {
@@ -432,6 +429,17 @@ impl Emulator {
             }
         }
         Err("MuMu 实例多次启动失败（系统 API 始终未出现 MuMuNxDevice 进程）".to_string())
+    }
+
+    /// 隐藏 MuMu 实例窗口（MuMuManager 支持的 hide_window，不做焦点切换）。
+    pub fn hide_window(&self) -> Result<(), String> {
+        self.control(
+            &["control", "-v", &self.instance.to_string(), "hide_window"],
+            Duration::from_secs(30),
+        )
+        .map(|value| {
+            log::info!("[MuMu] hide_window 返回: {value}");
+        })
     }
 
     pub fn shutdown(&mut self) -> Result<(), String> {

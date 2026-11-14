@@ -21,12 +21,23 @@ paths:
   mumu_instance: auto
   # adb.exe。auto = 读取 Alas deploy.yaml 的 AdbExecutable。
   adb_exe: auto
-  # electron = 直接启动 toolkit/webapp/alas.exe（推荐）；launcher = 启动 Alas.exe。
-  launch_mode: electron
+  # Alas 启动模式：
+  #   webui    = headless 启动 gui.py，浏览器访问 WebUI（无 Electron 窗口）
+  #   ui       = 显示 Electron UI
+  #   minimize = 启动 Electron UI 后最小化
+  launch_mode: webui
 
 alas:
   # 需要自动恢复的 Alas 配置名（对应 config/<名字>.json）。
   config_names: auto
+
+focus:
+  # 焦点策略：minimize（UI 就绪后 Win32 最小化）
+  #           hide_window（调用 MuMuManager control hide_window）
+  #           hook（注入 focus_hook.dll，保护期内拦截 SetForegroundWindow 等）
+  mode: minimize
+  # hook 模式使用的 DLL；相对路径按看门狗所在目录解析。
+  hook_dll: focus_hook.dll
 
 schedule:
   # 每天固定时间重启，例如 ["04:00", "16:00"]；为空则按 restart_interval_hours 间隔。

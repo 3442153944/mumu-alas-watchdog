@@ -1,4 +1,4 @@
-﻿# MuMu + Alas 自动重启看门狗（Rust + egui）
+# MuMu + Alas 自动重启看门狗（Rust + egui）
 
 用 Rust + egui 编写的 Windows 无人值守守护工具，面向 **MuMu 模拟器 + AzurLaneAutoScript（Alas）**：
 按计划完成「关 Alas → 重启 MuMu 实例 → 等 ADB 恢复 → 启动 Alas → 自动开始游戏脚本」，
@@ -25,17 +25,22 @@
 - **单实例**：重复打开 GUI 会唤起已有窗口；后台只允许一个实例；
 - **管理员权限**：启动时自动通过 UAC 提权；后续拉起的 GUI/守护/子进程继承管理员令牌；
 - **系统 API 判定**：实例是否运行以 Windows 进程 API 为准，不依赖 MuMuManager 自报字段；
+- **Alas 三种启动模式**：`webui`（headless 启动 gui.py，浏览器看 WebUI）、`ui`（Electron 窗口）、
+  `minimize`（Electron 启动后最小化）；WebUI 模式在配置页提供“打开配置页面”按钮；
+- **MuMu 焦点策略**：`minimize` / `hide_window` / `hook` 三选一；`hook` 通过注入
+  `focus_hook_v4.dll` + 全局 CBT Hook 阻止 MuMu 启动时抢前台，UI 就绪后无激活最小化；
 - **低开销**：守护进程空闲约 0.1% 单核 / 15 MB 内存。
 
 ## 工作原理
 
 完整重启流程：
 
-1. 结束 Alas（Electron / toolkit python）进程；
+1. 结束 Alas（Electron / toolkit python / webui python）进程；
 2. 用 MuMuManager 关闭指定 MuMu 实例；
 3. 启动实例并等待启动完成；
 4. 重启 adb server，连接并等待 `sys.boot_completed`；
-5. 写入 `config/reloadalas`，用 Win32 `CreateProcessW` 启动 Alas；
+5. 写入 `config/reloadalas`，按 `paths.launch_mode` 启动 Alas
+   （`webui` = `toolkit\python.exe gui.py --run <config>`；`ui` / `minimize` = Electron）；
 6. 等待 WebUI 就绪，并等待每个 Alas 配置出现 `Start scheduler loop`。
 
 巡检（默认每 60 秒）：
@@ -45,7 +50,7 @@
 - **ADB 截图存活**（默认每 60 秒）：`screencap` + `pull` 取回 1280x720 截图，统计非黑屏比例和
   平均亮度，黑屏/纯色画面连续 2 次触发完整重启；`pidof com.bilibili.azurlane` 等包名检测
   游戏进程，连续 3 次未发现触发完整重启；`dumpsys window` 附带前台状态；
-- Alas Electron 主进程数、WebUI 可访问性；
+- Alas 主进程数（webui 模式为 Python，ui/minimize 为 Electron）、WebUI 可访问性；
 - 当前任务的最后日志时间（疑似卡死可触发完整重启）；
 - 失败保护：重启失败后按指数退避进入冷却（最长 30 分钟；连续失败 10 次后按 1 小时），
   冷却期内巡检不会重复触发重启，避免异常时形成重启风暴；
@@ -61,7 +66,41 @@
 > 运行状态来自 Windows 进程 API，Android/游戏状态来自 ADB 截图与游戏进程检测。
 > MuMuManager 命令单次实测消耗 100~220ms CPU，因此巡检不再周期调用它。
 
-### 权限与状态判定
+## Alas 启动模式与 MuMu 焦点策略
+
+### `paths.launch_mode`
+
+| 值 | 行为 |
+| --- | --- |
+| `webui` | `toolkit\python.exe gui.py --run <config>` 隐藏启动，无 Electron 窗口；浏览器访问 `http://127.0.0.1:22267` 查看/操作 WebUI |
+| `ui` | 启动 Electron UI，保留窗口 |
+| `minimize` | 启动 Electron UI，WebUI 就绪后最小化窗口 |
+
+`webui` 模式下，控制台「配置 → Alas 启动方式」右侧会出现 **打开配置页面** 按钮，
+直接调用默认浏览器打开当前 WebUI 端口。
+
+### `focus.mode`（仅 MuMu）
+
+| 值 | 行为 |
+| --- | --- |
+| `minimize` | 启动后 Win32 无激活最小化 |
+| `hide_window` | 启动后调用 `MuMuManager control hide_window` 隐藏 MuMu 窗口 |
+| `hook` | 向 MuMuManager / MuMuNxMain / MuMuNxDevice 注入 `focus_hook_v4.dll`，Hook `SetForegroundWindow`、`BringWindowToTop`、`SetActiveWindow`、`ShowWindow`、`SetWindowPos`、`SetFocus`，并安装全局 `WH_CBT` Hook，UI 就绪后清开关并最小化 |
+
+`hook` 模式实测完整重启期间前台窗口不变；DLL 文件需放在看门狗同目录，配置项：
+
+```yaml
+focus:
+  mode: hook
+  hook_dll: focus_hook_v4.dll
+```
+
+构建 Hook DLL：
+
+```powershell
+gcc -shared -O2 -o focus_hook_v4.dll tools/focus_hook.c -luser32 -lkernel32
+```
+
 
 - 启动 GUI / 守护 / 重启 / 安装监督者时，如果当前不是管理员，会自动用 `ShellExecuteW("runas")`
   重新启动自己并请求 UAC；用户同意后，后续 `--daemon`、GUI、脚本子进程都继承管理员令牌。
@@ -127,6 +166,7 @@ cargo build --release
 - `MuMuAlasWatchdog.exe`
 - `config.example.yml`（首次运行生成 config.yml，之后读取 config.yml）
 - 可选 `icon.ico`（托盘图标优先使用 exe 内嵌资源，文件仅作兜底）
+- 可选 `focus_hook_v4.dll`（仅 `focus.mode: hook` 需要，必须与 exe 同目录）
 
 托盘/窗口图标和背景图片通过 `build.rs` 在构建期嵌入，`assets/` 不需要随程序分发。
 `cargo build`（debug）会生成带控制台的版本，便于查看 CLI 日志。
@@ -174,7 +214,8 @@ MuMuAlasWatchdog.exe --config D:\path\config.yml
 
 | 分组 | 说明 |
 | --- | --- |
-| `paths` | Alas 根目录、MuMuManager.exe、实例编号、adb.exe、启动方式（`auto` = 自动识别） |
+| `paths` | Alas 根目录、MuMuManager.exe、实例编号、adb.exe、Alas 启动模式（`webui` / `ui` / `minimize`；`auto` = 自动识别） |
+| `focus` | MuMu 焦点策略：`minimize` / `hide_window` / `hook`，以及 `hook_dll` |
 | `alas` | 需要恢复的 Alas 配置名（对应 `config/<名字>.json`） |
 | `schedule` | 固定重启时刻 / 间隔小时、启动立即重启、启动自愈、失败重试、首次宽限 |
 | `health` | 巡检间隔、ADB 失败阈值、**ADB 截图/游戏存活检测**、模拟器内存上限、模拟器/Alas 退出自愈、任务卡死判定与冷却 |
@@ -220,6 +261,7 @@ MuMuAlasWatchdog.exe --config D:\path\config.yml
 
 - **运行概览**：状态卡、下次重启、看门狗 CPU/内存/句柄、启动/停止/重启按钮、开机自启与监督者安装；
 - **配置**：路径选择、计划/健康/超时/监控等结构化编辑，保存并热重载；
+  `paths.launch_mode = webui` 时，Alas 启动方式右侧提供“打开配置页面”按钮，直接打开 WebUI；
 - **运行日志**：自动刷新最近日志，可打开日志目录；
 - **外观**：背景与控件透明度拖动实时预览、内置/自定义背景、恢复默认、保存外观。
 
@@ -235,7 +277,8 @@ F:\自动化脚本\
 │  ├─ main.rs / lib.rs          # 入口与模块导出
 │  ├─ cli.rs                    # CLI 子命令（GUI / 后台 / 维护命令）
 │  ├─ watchdog.rs               # 主编排：重启、巡检、调度、自监控、单实例锁
-│  ├─ emulator.rs / alas.rs     # MuMuManager 与 Alas 控制
+│  ├─ emulator.rs / alas.rs     # MuMuManager 与 Alas 控制（含 webui/ui/minimize）
+│  ├─ focus_guard.rs            # MuMu 焦点策略（minimize / hide_window / hook）
 │  ├─ layout.rs / logwatch.rs   # 环境探测与日志增量读取
 │  ├─ schedule.rs / status.rs   # 计划计算与状态采集
 │  ├─ config.rs                 # config.yml 读取
@@ -254,6 +297,8 @@ F:\自动化脚本\
 ├─ build.rs / app.rc            # 资源嵌入
 ├─ docs\gui-rust.png            # 控制台截图
 ├─ tests\core.rs                # 计划/工具集成测试
+├─ tools\focus_hook.c           # 焦点 Hook DLL 源码
+├─ focus_hook_v4.dll            # focus.mode=hook 时注入 MuMu 的 DLL
 ├─ config.example.yml           # 配置示例
 ├─ icon.ico                     # 托盘图标兜底
 └─ MuMuAlasWatchdog.exe         # 正式入口
@@ -267,6 +312,18 @@ F:\自动化脚本\
 
 回退方法：先 `MuMuAlasWatchdog.exe --stop` 停 Rust 看门狗，再到
 `F:\自动化脚本-python-legacy` 执行 `python -m mumu_alas_watchdog --start` 并重新安装自启。
+
+## 验证记录（2026-11-15）
+
+- `cargo test --release`：全部通过（lib + 计划/工具集成测试 + 单文件 ≤1000 行检查）；
+- **webui 模式**：ALAS 以 `toolkit\python.exe gui.py --run alas` 后台运行，无 Electron 窗口；
+  `http://127.0.0.1:22267` 返回 **200**，进程树为 Python（`python.exe` → 子进程），
+  MuMu 保持最小化；
+- **hook 模式**：注入 `MuMuManager.exe` / `MuMuNxMain.exe` / `MuMuNxDevice.exe`，
+  全局 CBT Hook 安装成功；完整重启约 1分20秒，期间前台窗口变化 **0 次**，
+  结束后 MuMu 主窗口与实例窗口均 `minimized`，保护开关自动删除；
+- **视觉配置按钮**：`paths.launch_mode = webui` 时，配置页“Alas 启动方式”右侧显示
+  “打开配置页面”，调用默认浏览器打开 WebUI。
 
 ## 验证记录（2026-11-06）
 

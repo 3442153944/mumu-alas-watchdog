@@ -89,15 +89,16 @@ pub(super) fn field(ui: &mut egui::Ui, key: &str, value: &mut Value, default: &V
     } else if matches!(key, "launch_mode" | "level") {
         let mut text = value.as_str().unwrap_or_default().to_owned();
         let options: &[&str] = if key == "launch_mode" {
-            &["electron", "launcher"]
+            &["webui", "ui", "minimize"]
         } else {
             &["DEBUG", "INFO", "WARNING", "ERROR"]
         };
         let label = |option: &str| -> &'static str {
             if key == "launch_mode" {
                 match option {
-                    "electron" => "直接启动（electron）",
-                    "launcher" => "启动器（launcher）",
+                    "webui" => "WebUI（headless）",
+                    "ui" => "UI（Electron）",
+                    "minimize" => "最小化（Electron）",
                     _ => "未知方式",
                 }
             } else {

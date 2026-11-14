@@ -7,9 +7,15 @@ use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Local, TimeZone};
 use windows_sys::Win32::Foundation::{
-    BOOL, CloseHandle, FILETIME, HANDLE, HWND, INVALID_HANDLE_VALUE, LPARAM, WAIT_TIMEOUT,
+    BOOL, CloseHandle, FILETIME, FreeLibrary, HANDLE, HWND, INVALID_HANDLE_VALUE, LPARAM,
+    WAIT_TIMEOUT,
 };
 use windows_sys::Win32::System::Console::{AttachConsole, GetConsoleWindow, ATTACH_PARENT_PROCESS};
+use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
+use windows_sys::Win32::System::Memory::{
+    VirtualAllocEx, VirtualFreeEx, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE,
+};
+use windows_sys::Win32::System::Diagnostics::Debug::WriteProcessMemory;
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
 };
@@ -17,8 +23,9 @@ use windows_sys::Win32::System::ProcessStatus::{
     GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
 };
 use windows_sys::Win32::System::Threading::{
-    GetCurrentProcess, GetProcessHandleCount, GetProcessTimes, OpenProcess,
-    QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
+    CreateRemoteThread, GetCurrentProcess, GetExitCodeThread, GetProcessHandleCount,
+    GetProcessTimes, OpenProcess, QueryFullProcessImageNameW, WaitForSingleObject,
+    PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows_sys::Win32::UI::Shell::{IsUserAnAdmin, ShellExecuteW};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -397,6 +404,123 @@ pub fn minimize_windows_for_process_name(name: &str, timeout: Duration) -> usize
             return count;
         }
         std::thread::sleep(Duration::from_millis(300));
+    }
+}
+
+/// 远程注入 DLL：OpenProcess + VirtualAllocEx + WriteProcessMemory + CreateRemoteThread(LoadLibraryW)。
+pub fn inject_dll(pid: u32, dll: &std::path::Path) -> Result<(), String> {
+    if !dll.is_file() {
+        return Err(format!("找不到要注入的 DLL: {}", dll.display()));
+    }
+    let dll_text = dll.to_string_lossy().to_string();
+
+    unsafe {
+        let process = OpenProcess(0x1F0FFF, 0, pid);
+        if process.is_null() {
+            return Err(format!(
+                "OpenProcess 失败: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        let result = (|| -> Result<(), String> {
+            let utf16: Vec<u16> = dll_text.encode_utf16().chain(std::iter::once(0)).collect();
+            let bytes_len = utf16.len() * 2;
+            let remote = VirtualAllocEx(
+                process,
+                std::ptr::null(),
+                bytes_len,
+                MEM_COMMIT | MEM_RESERVE,
+                PAGE_READWRITE,
+            );
+            if remote.is_null() {
+                return Err(format!(
+                    "VirtualAllocEx 失败: {}",
+                    std::io::Error::last_os_error()
+                ));
+            }
+            let mut written = 0usize;
+            if WriteProcessMemory(
+                process,
+                remote,
+                utf16.as_ptr() as *const std::ffi::c_void,
+                bytes_len,
+                &mut written,
+            ) == 0
+            {
+                return Err(format!(
+                    "WriteProcessMemory 失败: {}",
+                    std::io::Error::last_os_error()
+                ));
+            }
+
+            let kernel_name = wide_text("kernel32.dll");
+            let kernel = GetModuleHandleW(kernel_name.as_ptr());
+            if kernel.is_null() {
+                return Err("GetModuleHandleW(kernel32) 失败".to_string());
+            }
+            let load_library = GetProcAddress(kernel, b"LoadLibraryW\0".as_ptr());
+            let Some(load_library) = load_library else {
+                return Err("GetProcAddress(LoadLibraryW) 失败".to_string());
+            };
+            let start: unsafe extern "system" fn(*mut std::ffi::c_void) -> u32 =
+                std::mem::transmute(load_library);
+            let mut thread_id = 0u32;
+            let thread = CreateRemoteThread(
+                process,
+                std::ptr::null(),
+                0,
+                Some(start),
+                remote,
+                0,
+                &mut thread_id,
+            );
+            if thread.is_null() {
+                return Err(format!(
+                    "CreateRemoteThread 失败: {}",
+                    std::io::Error::last_os_error()
+                ));
+            }
+            WaitForSingleObject(thread, 10000);
+            let mut exit_code = 0u32;
+            GetExitCodeThread(thread, &mut exit_code);
+            CloseHandle(thread);
+            VirtualFreeEx(process, remote, 0, MEM_RELEASE);
+            if exit_code == 0 {
+                return Err("远程 LoadLibraryW 返回 0（注入失败）".to_string());
+            }
+            Ok(())
+        })();
+        CloseHandle(process);
+        result
+    }
+}
+
+/// 加载 DLL，返回模块句柄（isize）。
+pub fn load_library(path: &std::path::Path) -> Result<isize, String> {
+    let wide = wide_text(&path.to_string_lossy());
+    let handle = unsafe { LoadLibraryW(wide.as_ptr()) };
+    if handle.is_null() {
+        Err(std::io::Error::last_os_error().to_string())
+    } else {
+        Ok(handle as isize)
+    }
+}
+
+/// 从已加载模块取导出函数地址。
+pub fn proc_address(module: isize, name: &str) -> Option<isize> {
+    let name = std::ffi::CString::new(name).ok()?;
+    let address = unsafe {
+        GetProcAddress(module as *mut std::ffi::c_void, name.as_ptr() as *const u8)
+    };
+    address.map(|function| function as isize)
+}
+
+/// 释放 LoadLibrary 加载的模块。
+pub fn free_library(module: isize) {
+    if module != 0 {
+        unsafe {
+            FreeLibrary(module as *mut std::ffi::c_void);
+        }
     }
 }
 

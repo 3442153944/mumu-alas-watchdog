@@ -6,7 +6,10 @@ impl GuiApp {
         ui: &mut egui::Ui,
         _ctx: &egui::Context,
     ) {
-        if let Some(settings) = self.editor.show(ui, self.reload_pending.is_some()) {
+        let webui_port = self.status["alas"]["webui_port"]
+            .as_u64()
+            .unwrap_or(22267) as u16;
+        if let Some(settings) = self.editor.show(ui, self.reload_pending.is_some(), webui_port) {
             // 丢弃旧接收端后，原状态轮询线程会自行退出。
             let replacement = GuiApp::new(settings);
             self.settings = replacement.settings;

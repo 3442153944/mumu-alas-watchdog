@@ -214,6 +214,15 @@ impl Watchdog {
                 return Err("收到退出请求，已中止本次重启（MuMu 已关闭）".to_string());
             }
             log::info!("[重启] 步骤 3/6：启动 MuMu 实例");
+            // 按配置的焦点策略启动保护：minimize / hide_window / hook。
+            let focus_guard = crate::focus_guard::FocusGuard::start(
+                self.settings.focus_mode,
+                self.settings.focus_hook_dll_path(),
+            );
+            log::info!(
+                "[重启] 焦点策略: {}",
+                self.settings.focus_mode.as_str()
+            );
             let emulator_pid = self.emulator.launch()?;
             log::info!("[重启] 系统 API 确认 MuMu 已启动 pid={emulator_pid}");
             self.refresh_emulator_runtime();
@@ -230,6 +239,8 @@ impl Watchdog {
             if self.manual_stop_pending() {
                 return Err("收到退出请求，已中止本次重启（Alas 已启动）".to_string());
             }
+            // UI 已就绪：停止焦点保护，并做对应收尾（清开关 + 最小化）。
+            focus_guard.finish();
             log::info!("[重启] 步骤 6/6：等待游戏脚本自动开始");
             let electron_alive = || self.alas.electron_main_pid().is_some();
             let webui_ok = || self.alas.webui_ok();
@@ -325,6 +336,16 @@ impl Watchdog {
     pub fn ensure_running_on_start(&mut self) -> Result<(), String> {
         log::info!("[启动] 检查初始运行环境...");
         self.refresh_emulator_runtime();
+        let emulator_needs_start = !self.emulator.api_instance_alive();
+        let alas_needs_start = self.alas.electron_main_pid().is_none();
+        let focus_guard = if emulator_needs_start || alas_needs_start {
+            Some(crate::focus_guard::FocusGuard::start(
+                self.settings.focus_mode,
+                self.settings.focus_hook_dll_path(),
+            ))
+        } else {
+            None
+        };
         if !self.emulator.api_instance_alive() {
             log::info!("[启动] 系统 API 确认模拟器未运行，正在启动");
             let pid = self.emulator.launch()?;
@@ -339,6 +360,9 @@ impl Watchdog {
             log::info!("[启动] Alas 已在运行（Electron PID {pid}）");
             if !self.alas.webui_ok() {
                 log::warn!("[启动] WebUI 暂时不可访问，交由巡检继续处理");
+            }
+            if let Some(guard) = focus_guard {
+                guard.finish();
             }
             return Ok(());
         }
@@ -356,6 +380,9 @@ impl Watchdog {
             self.settings.scheduler_start_timeout,
         )?;
         self.logwatch.restore_offsets(offsets);
+        if let Some(guard) = focus_guard {
+            guard.finish();
+        }
         Ok(())
     }
 

@@ -374,6 +374,7 @@ pub fn detect_layout(settings: &Settings) -> Result<Layout, String> {
 
     let electron_exe = alas_root.join("toolkit").join("webapp").join("alas.exe");
     let launcher_exe = alas_root.join("Alas.exe");
+    let toolkit_python = alas_root.join("toolkit").join("python.exe");
     let mut launch_mode = settings.launch_mode.clone();
     if launch_mode == "launcher" && !launcher_exe.exists() {
         launch_mode = "electron".to_string();
@@ -385,6 +386,16 @@ pub fn detect_layout(settings: &Settings) -> Result<Layout, String> {
             return Err(format!("找不到 Alas 启动文件: {}", electron_exe.display()));
         }
     }
+    if launch_mode == "minimize" && !electron_exe.exists() {
+        if launcher_exe.exists() {
+            launch_mode = "launcher".to_string();
+        } else {
+            return Err(format!("找不到 Alas 启动文件: {}", electron_exe.display()));
+        }
+    }
+    if launch_mode == "webui" && !toolkit_python.exists() {
+        launch_mode = "electron".to_string();
+    }
     if !alas_root.join("gui.py").exists() {
         return Err(format!("Alas 目录不完整（没有 gui.py）: {}", alas_root.display()));
     }
@@ -392,7 +403,7 @@ pub fn detect_layout(settings: &Settings) -> Result<Layout, String> {
     Ok(Layout {
         electron_exe,
         launcher_exe,
-        toolkit_python: alas_root.join("toolkit").join("python.exe"),
+        toolkit_python,
         alas_log_dir: alas_root.join("log"),
         webui_port,
         serial,

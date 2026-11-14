@@ -144,11 +144,13 @@ fn validate_types(raw: &serde_yaml::Value) -> Result<(), String> {
             }
         }
     }
-    if raw["paths"]["launch_mode"]
-        .as_str()
-        .is_some_and(|s| !matches!(s, "electron" | "launcher"))
-    {
-        return Err("启动方式必须为 electron 或 launcher".into());
+    if raw["paths"]["launch_mode"].as_str().is_some_and(|s| {
+        !matches!(
+            s,
+            "webui" | "ui" | "minimize" | "electron" | "launcher" | "cli" | "headless"
+        )
+    }) {
+        return Err("启动方式必须为 webui / ui / minimize".into());
     }
     if raw["logging"]["level"].as_str().is_some_and(|s| {
         !matches!(

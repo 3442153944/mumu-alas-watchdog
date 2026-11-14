@@ -54,7 +54,12 @@ impl ConfigEditor {
         }
     }
 
-    pub fn show(&mut self, ui: &mut egui::Ui, reload_busy: bool) -> Option<Settings> {
+    pub fn show(
+        &mut self,
+        ui: &mut egui::Ui,
+        reload_busy: bool,
+        webui_port: u16,
+    ) -> Option<Settings> {
         let mut saved = None;
         ui.horizontal_wrapped(|ui| {
             ui.heading("配置");
@@ -124,7 +129,9 @@ impl ConfigEditor {
                                         let width = ui.available_width();
                                         if width < 760.0 {
                                             ui.label(label(key)).on_hover_text(key);
-                                            field(ui, key, value, default);
+                                            field_with_webui_button(
+                                                ui, key, value, default, webui_port,
+                                            );
                                         } else {
                                             ui.horizontal_top(|ui| {
                                                 ui.add_sized(
@@ -138,7 +145,9 @@ impl ConfigEditor {
                                                     egui::vec2(remaining, 36.0),
                                                     egui::Layout::top_down(egui::Align::Min),
                                                     |ui| {
-                                                        field(ui, key, value, default);
+                                                        field_with_webui_button(
+                                                            ui, key, value, default, webui_port,
+                                                        );
                                                     },
                                                 );
                                             });
@@ -181,6 +190,28 @@ impl ConfigEditor {
         }
         result
     }
+}
+
+fn field_with_webui_button(
+    ui: &mut egui::Ui,
+    key: &str,
+    value: &mut Value,
+    default: &Value,
+    webui_port: u16,
+) {
+    ui.horizontal(|ui| {
+        field(ui, key, value, default);
+        let is_webui = key == "launch_mode"
+            && value
+                .as_str()
+                .is_some_and(|text| text.eq_ignore_ascii_case("webui"));
+        if is_webui && ui.button("打开配置页面").clicked() {
+            let url = format!("http://127.0.0.1:{webui_port}");
+            let _ = std::process::Command::new("cmd")
+                .args(["/C", "start", "", &url])
+                .spawn();
+        }
+    });
 }
 
 pub fn validate(value: &Value) -> Result<(), String> {

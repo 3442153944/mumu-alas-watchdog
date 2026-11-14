@@ -21,6 +21,10 @@ pub struct Settings {
     pub adb_exe: String,
     pub launch_mode: String,
     pub config_names: Option<Vec<String>>,
+    /// 焦点策略：minimize / hide_window / hook
+    pub focus_mode: crate::focus_guard::FocusMode,
+    /// focus_hook.dll 路径，相对路径按看门狗目录解析
+    pub focus_hook_dll: String,
 
     pub restart_times: Vec<(u32, u32)>,
     pub restart_interval_hours: f64,
@@ -121,6 +125,15 @@ fn as_i64(value: Option<&Value>, default: i64) -> i64 {
 }
 
 impl Settings {
+    pub fn focus_hook_dll_path(&self) -> PathBuf {
+        let path = PathBuf::from(&self.focus_hook_dll);
+        if path.is_absolute() {
+            path
+        } else {
+            constants::wd_dir().join(path)
+        }
+    }
+
     pub fn load(path: &Path) -> Result<Settings, String> {
         let mut created = false;
         if !path.exists() {
@@ -150,10 +163,15 @@ impl Settings {
         let launch_mode = {
             let mode = as_string(mapping_get(&raw, &["paths", "launch_mode"]), "electron")
                 .to_ascii_lowercase();
-            if mode == "launcher" {
-                "launcher".to_string()
-            } else {
-                "electron".to_string()
+            match mode.as_str() {
+                // webui：headless 启动 gui.py，浏览器看 WebUI
+                "webui" | "cli" | "headless" => "webui".to_string(),
+                // minimize：Electron UI 启动后最小化
+                "minimize" => "minimize".to_string(),
+                // launcher：旧版启动器
+                "launcher" => "launcher".to_string(),
+                // ui / electron：显示 Electron UI
+                _ => "electron".to_string(),
             }
         };
         let mumu_instance = match mapping_get(&raw, &["paths", "mumu_instance"]) {
@@ -221,6 +239,14 @@ impl Settings {
             adb_exe,
             launch_mode,
             config_names,
+            focus_mode: crate::focus_guard::FocusMode::from_config(&as_string(
+                mapping_get(&raw, &["focus", "mode"]),
+                "minimize",
+            )),
+            focus_hook_dll: as_string(
+                mapping_get(&raw, &["focus", "hook_dll"]),
+                "focus_hook.dll",
+            ),
             restart_times,
             restart_interval_hours: as_f64(
                 mapping_get(&raw, &["schedule", "restart_interval_hours"]),

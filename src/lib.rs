@@ -7,6 +7,7 @@ pub mod config;
 pub mod config_editor;
 pub mod constants;
 pub mod emulator;
+pub mod focus_guard;
 pub mod gui;
 pub mod integrations;
 pub mod instance;
