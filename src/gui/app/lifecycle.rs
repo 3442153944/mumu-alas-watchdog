@@ -47,7 +47,7 @@ impl GuiApp {
             .frame(
                 egui::Frame::new()
                     .fill(theme::surface(&self.appearance))
-                    .inner_margin(20.0),
+                    .inner_margin(egui::Margin::symmetric(24, 12)),
             )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
@@ -64,12 +64,19 @@ impl GuiApp {
                         ui.small("每 2 秒刷新状态");
                     });
                 });
-                ui.add_space(16.0);
+                ui.add_space(4.0);
                 ui.horizontal(|ui| {
                     for (index, title) in
                         ["运行概览", "配置", "运行日志", "外观"].iter().enumerate()
                     {
-                        ui.selectable_value(&mut self.page, index, *title);
+                        let tab = ui.selectable_value(&mut self.page, index, *title);
+                        if self.page == index {
+                            let rect = tab.rect.shrink2(egui::vec2(10.0, 0.0));
+                            ui.painter().line_segment(
+                                [rect.left_bottom(), rect.right_bottom()],
+                                egui::Stroke::new(2.0, theme::PANEL_BLUE),
+                            );
+                        }
                     }
                 });
             });
@@ -77,12 +84,10 @@ impl GuiApp {
             .frame(
                 egui::Frame::new()
                     .fill(theme::surface(&self.appearance))
-                    .inner_margin(8.0),
+                    .inner_margin(egui::Margin::symmetric(24, 10)),
             )
             .show(ctx, |ui| {
-                ui.add_space(6.0);
-                ui.label(&self.message);
-                ui.add_space(6.0);
+                ui.small(&self.message);
             });
         let page_appearance = self.appearance.clone();
         theme::content_panel(ctx, &page_appearance, |ui| self.show_page(ui, ctx));

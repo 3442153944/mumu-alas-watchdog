@@ -216,6 +216,9 @@ impl Emulator {
     fn kill_instance_leftovers(&self) -> usize {
         let mut total = 0;
         for round in 1..=3 {
+            if util::stop_requested() {
+                break;
+            }
             let processes = self.matching_processes(true);
             if processes.is_empty() {
                 break;
@@ -242,7 +245,7 @@ impl Emulator {
             if self.matching_processes(instance_only).is_empty() {
                 return true;
             }
-            if Instant::now() >= deadline {
+            if Instant::now() >= deadline || util::stop_requested() {
                 return false;
             }
             std::thread::sleep(Duration::from_millis(500));
@@ -259,6 +262,9 @@ impl Emulator {
             if self.instance_gone() {
                 return true;
             }
+            if util::stop_requested() {
+                return false;
+            }
             std::thread::sleep(Duration::from_secs(2));
         }
         self.instance_gone()
@@ -274,6 +280,9 @@ impl Emulator {
             if self.api_main_alive() {
                 return true;
             }
+            if util::stop_requested() {
+                return false;
+            }
             std::thread::sleep(Duration::from_secs(2));
         }
         self.api_main_alive()
@@ -284,6 +293,9 @@ impl Emulator {
         log::warn!("[MuMu] 执行硬恢复：结束 MuMu 全部相关进程并重启主程序");
         let mut total = 0;
         for round in 1..=4 {
+            if util::stop_requested() {
+                return Err("收到退出请求，已中止 MuMu 硬恢复".to_string());
+            }
             let processes = self.matching_processes(false);
             if processes.is_empty() {
                 break;
@@ -359,6 +371,9 @@ impl Emulator {
         let deadline = Instant::now() + timeout;
         let mut last_report = Instant::now() - Duration::from_secs(30);
         while Instant::now() < deadline {
+            if util::stop_requested() {
+                return Err("收到退出请求，已中止等待模拟器启动".to_string());
+            }
             if let Some(pid) = self.api_instance_pid() {
                 self.last_pid = Some(pid);
                 log::info!("[MuMu] 系统 API 确认实例进程已出现 pid={pid}");
@@ -377,8 +392,18 @@ impl Emulator {
     }
 
     pub fn launch(&mut self) -> Result<u32, String> {
+        self.launch_guarded(None)
+    }
+
+    pub(crate) fn launch_guarded(
+        &mut self,
+        mut guard: Option<&mut crate::focus_guard::FocusGuard>,
+    ) -> Result<u32, String> {
         self.ensure_main_running()?;
         for attempt in 1..=3 {
+            if util::stop_requested() {
+                return Err("收到退出请求，已中止启动 MuMu".to_string());
+            }
             if let Some(pid) = self.api_instance_pid() {
                 self.last_pid = Some(pid);
                 log::info!("[MuMu] 系统 API 确认实例已在运行 pid={pid}");
@@ -398,18 +423,54 @@ impl Emulator {
                 }
             }
             log::info!("[MuMu] 发送 control launch（第 {attempt} 次）...");
-            match self.control(
-                &["control", "-v", &self.instance.to_string(), "launch"],
-                Duration::from_secs(120),
-            ) {
-                Ok(value) => log::info!("[MuMu] control launch 返回: {value}"),
-                Err(err) => log::warn!("[MuMu] control launch 命令失败: {err}"),
+            let instance = self.instance.to_string();
+            let args = ["control", "-v", &instance, "launch"];
+            let timeout = Duration::from_secs(self.settings.emulator_boot_timeout);
+            let mut retry = false;
+            let started = loop {
+                if util::stop_requested() {
+                    return Err("收到退出请求，已中止启动 MuMu".into());
+                }
+                if let Some(pid) = self.api_instance_pid() {
+                    self.last_pid = Some(pid);
+                    break Ok(pid);
+                }
+                match self.control(&args, Duration::from_secs(120)) {
+                    Ok(value) => {
+                        log::info!("[MuMu] control launch 返回: {value}");
+                        break self.wait_started_by_api(timeout);
+                    }
+                    Err(err) => {
+                        log::warn!("[MuMu] control launch 命令失败，先核实实例进程: {err}");
+                    }
+                }
+                // 命令报错时实例也可能已经在启动，先确认进程再决定是否补发。
+                let result = self.wait_started_by_api(timeout.min(Duration::from_secs(15)));
+                if let Ok(pid) = result {
+                    log::info!("[MuMu] 控制命令报错但实例已启动 pid={pid}，保留当前焦点策略");
+                    break Ok(pid);
+                }
+                if retry || util::stop_requested() {
+                    break result;
+                }
+                if let Some(g) = guard.as_deref_mut() {
+                    g.fallback_to_minimize();
+                }
+                retry = true;
+                log::warn!("[MuMu] 未检测到实例，补发一次 launch，不重启主程序");
+            };
+            if util::stop_requested() {
+                return Err("收到退出请求，已中止启动 MuMu".into());
             }
-            match self.wait_started_by_api(Duration::from_secs(self.settings.emulator_boot_timeout)) {
+            match started {
                 Ok(pid) => {
                     if self.settings.focus_mode == crate::focus_guard::FocusMode::HideWindow {
                         if let Err(err) = self.hide_window() {
                             log::warn!("[MuMu] hide_window 失败，回落到最小化: {err}");
+                            win32::minimize_windows_for_process_name(
+                                "MuMuNxDevice.exe",
+                                Duration::from_secs(3),
+                            );
                         }
                     }
                     std::thread::sleep(Duration::from_secs(5));
@@ -543,6 +604,9 @@ impl Emulator {
             if self.adb_state() == "device" {
                 return true;
             }
+            if util::stop_requested() {
+                return false;
+            }
             std::thread::sleep(Duration::from_secs(2));
         }
         false
@@ -555,6 +619,9 @@ impl Emulator {
             if result.stdout.trim() == "1" {
                 return true;
             }
+            if util::stop_requested() {
+                return false;
+            }
             std::thread::sleep(Duration::from_secs(2));
         }
         false
@@ -562,6 +629,9 @@ impl Emulator {
 
     pub fn wait_adb_ready(&mut self) -> Result<(), String> {
         log::info!("[ADB] 等待连接恢复: {}", self.serial);
+        if util::stop_requested() {
+            return Err("收到退出请求，已中止等待 ADB".to_string());
+        }
         if self.settings.kill_adb_server {
             log::info!("[ADB] 结束旧 adb server 以清除卡死连接");
             self.kill_adb_server();
@@ -571,6 +641,9 @@ impl Emulator {
         let mut attempt = 0;
         while Instant::now() < deadline {
             attempt += 1;
+            if util::stop_requested() {
+                return Err("收到退出请求，已中止等待 ADB".to_string());
+            }
             self.adb(&["connect", &self.serial], Duration::from_secs(30));
             if self.wait_device(Duration::from_secs(30)) && self.wait_boot(Duration::from_secs(120)) {
                 let result = self.adb_shell(&["echo", "watchdog-ok"], Duration::from_secs(15));

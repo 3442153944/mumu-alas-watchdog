@@ -86,6 +86,22 @@ pub(super) fn field(ui: &mut egui::Ui, key: &str, value: &mut Value, default: &V
                 Value::Number((number as u64).into())
             };
         }
+    } else if key == "mode" {
+        use crate::focus_guard::FocusMode;
+        let mut mode = FocusMode::from_config(value.as_str().unwrap_or_default());
+        let label = |mode| match mode {
+            FocusMode::Minimize => "Win32 最小化（推荐，无注入）",
+            FocusMode::HideWindow => "MuMu 隐藏窗口（无注入）",
+            FocusMode::Hook => "Hook 防抢焦点（DLL 注入）",
+        };
+        egui::ComboBox::from_id_salt(key)
+            .selected_text(label(mode))
+            .show_ui(ui, |ui| {
+                for option in [FocusMode::Minimize, FocusMode::HideWindow, FocusMode::Hook] {
+                    ui.selectable_value(&mut mode, option, label(option));
+                }
+            });
+        *value = Value::String(mode.as_str().into());
     } else if matches!(key, "launch_mode" | "level") {
         let mut text = value.as_str().unwrap_or_default().to_owned();
         let options: &[&str] = if key == "launch_mode" {

@@ -72,16 +72,14 @@ impl ScreenChecker {
 
     fn screenshot(&self) -> Result<(Vec<u8>, String), String> {
         let remote = "/sdcard/muw_watchdog_screen.png";
-        let local = std::env::temp_dir().join(format!(
-            "muw-watchdog-screen-{}.png",
-            std::process::id()
-        ));
+        let (file, local) = util::capture_file(".png")
+            .map_err(|e| format!("创建截图临时文件失败: {e}"))?;
+        drop(file);
         let capture = self.adb(
             &["-s", &self.serial, "shell", "screencap", "-p", remote],
             Duration::from_secs(25),
         );
         if capture.timed_out || capture.rc != 0 {
-            let _ = std::fs::remove_file(&local);
             return Err(format!(
                 "screencap 失败 rc={} timed_out={} {}",
                 capture.rc,
@@ -104,7 +102,6 @@ impl ScreenChecker {
             Duration::from_secs(10),
         );
         if pull.timed_out || pull.rc != 0 {
-            let _ = std::fs::remove_file(&local);
             return Err(format!(
                 "pull 截图失败 rc={} timed_out={} {}",
                 pull.rc,
@@ -113,7 +110,6 @@ impl ScreenChecker {
             ));
         }
         let bytes = std::fs::read(&local).map_err(|err| format!("读取截图失败: {err}"));
-        let _ = std::fs::remove_file(&local);
         let bytes = bytes?;
         Ok((bytes, "截图已取回".to_string()))
     }

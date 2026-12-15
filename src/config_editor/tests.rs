@@ -38,3 +38,22 @@ fn saving_preserves_unknown_keys_and_detects_external_changes() {
     fs::remove_file(path.with_extension("yml.bak")).unwrap();
     fs::remove_file(path).unwrap();
 }
+
+#[test]
+fn focus_options_survive_editor_save_and_reload() {
+    use crate::focus_guard::FocusMode;
+    let path = std::env::temp_dir().join(format!("muw-focus-{}.yml", std::process::id()));
+    fs::write(&path, "{}").unwrap();
+    let mut editor = ConfigEditor::load(&path);
+    assert_eq!(editor.draft["focus"]["mode"], "minimize");
+    for mode in [FocusMode::Hook, FocusMode::HideWindow, FocusMode::Minimize] {
+        editor.draft["focus"]["mode"] = Value::String(mode.as_str().into());
+        editor.draft["focus"]["hook_dll"] = Value::String("custom.dll".into());
+        assert_eq!(editor.save().unwrap().focus_mode, mode);
+        let settings = crate::reload::read_settings(&path).unwrap();
+        assert_eq!(settings.focus_mode, mode);
+        assert_eq!(settings.focus_hook_dll, "custom.dll");
+    }
+    fs::remove_file(path.with_extension("yml.bak")).unwrap();
+    fs::remove_file(path).unwrap();
+}

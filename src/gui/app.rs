@@ -56,7 +56,7 @@ impl GuiApp {
             receiver,
             status: Json::Null,
             logs: String::new(),
-            message: "就绪：看门狗未运行时可查看状态；点“启动看门狗”后后台常驻".to_string(),
+            message: "就绪 · 关闭控制台不会停止后台看门狗".to_string(),
             last_log_refresh: Instant::now() - Duration::from_secs(10),
             reload_pending: None,
             background: None,

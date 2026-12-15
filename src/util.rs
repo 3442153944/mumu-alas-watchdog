@@ -106,24 +106,52 @@ impl CmdResult {
 }
 
 /// 执行命令并捕获输出；带超时（超时后 kill）。std 的 Command 在 Windows 下最终走 CreateProcessW。
+///
+/// 输出走临时文件而不是管道：adb 这类程序会 fork 一个后台 server 进程，
+/// 它会继承父进程的 stdout/stderr 句柄。用管道时只要孙进程还活着，
+/// 读管道就会一直阻塞，整个看门狗线程跟着卡死（历史上 ADB 恢复就卡在这里）。
 pub fn run_cmd<S: AsRef<std::ffi::OsStr>>(program: S, args: &[&str], timeout: Duration) -> CmdResult {
-    let mut command = Command::new(program);
-    command
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .creation_flags(constants::CREATE_NO_WINDOW);
-    let mut child = match command.spawn() {
-        Ok(child) => child,
+    let (stdout_file, stdout_path) = match capture_file(".out") {
+        Ok(value) => value,
         Err(err) => {
             return CmdResult {
                 rc: -2,
                 stdout: String::new(),
-                stderr: err.to_string(),
+                stderr: format!("创建 stdout 临时文件失败: {err}"),
                 timed_out: false,
             }
         }
+    };
+    let (stderr_file, stderr_path) = match capture_file(".err") {
+        Ok(value) => value,
+        Err(err) => {
+            return CmdResult {
+                rc: -2,
+                stdout: String::new(),
+                stderr: format!("创建 stderr 临时文件失败: {err}"),
+                timed_out: false,
+            };
+        }
+    };
+    let cleanup = |code: i32, stdout: String, stderr: String, timed_out: bool| {
+        CmdResult {
+            rc: code,
+            stdout,
+            stderr,
+            timed_out,
+        }
+    };
+
+    let mut command = Command::new(program);
+    command
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(stdout_file))
+        .stderr(Stdio::from(stderr_file))
+        .creation_flags(constants::CREATE_NO_WINDOW);
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(err) => return cleanup(-2, String::new(), format!("创建进程失败: {err}"), false),
     };
     let deadline = Instant::now() + timeout;
     loop {
@@ -132,49 +160,59 @@ pub fn run_cmd<S: AsRef<std::ffi::OsStr>>(program: S, args: &[&str], timeout: Du
             Ok(None) => {
                 if Instant::now() >= deadline {
                     let pid = child.id();
-                    // 只 kill 子进程本身可能留下继承管道的孙进程，导致下面读取管道时永久阻塞。
-                    // 这里按进程树结束，确保 MuMuManager 等命令不会留下残留进程。
+                    // 只 kill 子进程本身可能留下继承句柄的孙进程；
+                    // 这里按进程树结束，确保 MuMuManager / adb 等命令不会留下残留进程。
                     let _ = taskkill_tree(pid);
                     let _ = child.wait();
-                    let output = drain_output(&mut child);
-                    return CmdResult {
-                        rc: -1,
-                        stdout: output.0,
-                        stderr: output.1,
-                        timed_out: true,
-                    };
+                    let stdout = read_capture(&stdout_path);
+                    let stderr = read_capture(&stderr_path);
+                    return cleanup(-1, stdout, stderr, true);
                 }
                 std::thread::sleep(Duration::from_millis(50));
             }
-            Err(err) => {
-                return CmdResult {
-                    rc: -2,
-                    stdout: String::new(),
-                    stderr: err.to_string(),
-                    timed_out: false,
-                }
-            }
+            Err(err) => return cleanup(-2, String::new(), format!("等待进程失败: {err}"), false),
         }
     }
-    let output = drain_output(&mut child);
-    CmdResult {
-        rc: child.wait().map(|status| status.code().unwrap_or(-1)).unwrap_or(-1),
-        stdout: output.0,
-        stderr: output.1,
-        timed_out: false,
-    }
+    let stdout = read_capture(&stdout_path);
+    let stderr = read_capture(&stderr_path);
+    let rc = child.wait().map(|status| status.code().unwrap_or(-1)).unwrap_or(-1);
+    cleanup(rc, stdout, stderr, false)
 }
 
-fn drain_output(child: &mut std::process::Child) -> (String, String) {
-    let mut stdout = String::new();
-    let mut stderr = String::new();
-    if let Some(mut pipe) = child.stdout.take() {
-        let _ = pipe.read_to_string(&mut stdout);
-    }
-    if let Some(mut pipe) = child.stderr.take() {
-        let _ = pipe.read_to_string(&mut stderr);
-    }
-    (stdout, stderr)
+/// TempPath 负责清理，随机文件名避免 PID 重用时覆盖旧文件。
+pub(crate) fn capture_file(suffix: &str) -> std::io::Result<(fs::File, tempfile::TempPath)> {
+    capture_in(suffix, &std::env::temp_dir(), &constants::wd_dir().join(".watchdog-tmp"))
+}
+
+fn capture_in(suffix: &str, primary: &Path, fallback: &Path) -> std::io::Result<(fs::File, tempfile::TempPath)> {
+    let create = |dir: &Path| tempfile::Builder::new().prefix("muw-").suffix(suffix).tempfile_in(dir);
+    let file = create(primary).or_else(|first| {
+        fs::create_dir_all(fallback).and_then(|()| create(fallback)).map_err(|second| {
+            std::io::Error::new(second.kind(), format!("{}: {first}；备用目录 {}: {second}", primary.display(), fallback.display()))
+        })
+    })?;
+    Ok(file.into_parts())
+}
+
+#[test]
+fn capture_falls_back_and_removes_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let blocked = dir.path().join("not-a-directory");
+    fs::write(&blocked, b"original").unwrap();
+    let fallback = dir.path().join("备用目录");
+    let (file, path) = capture_in(".out", &blocked, &fallback).unwrap();
+    let saved = path.to_path_buf();
+    assert!(saved.starts_with(&fallback));
+    drop(file);
+    drop(path);
+    assert!(!saved.exists());
+    assert_eq!(fs::read(blocked).unwrap(), b"original");
+}
+
+fn read_capture(path: &Path) -> String {
+    fs::read(path)
+        .map(|bytes| String::from_utf8_lossy(&bytes).to_string())
+        .unwrap_or_default()
 }
 
 /// 便捷执行：直接传入完整参数列表（第一个元素是程序）。
@@ -199,6 +237,17 @@ pub fn taskkill_tree(pid: u32) -> bool {
         Duration::from_secs(30),
     );
     result.rc == 0
+}
+
+/// 是否有待处理的停止请求（托盘退出 / `--stop`）。
+/// 长时间等待的循环（启动模拟器、等 ADB、硬恢复）靠它提前退出，
+/// 否则主循环卡在等待里时，托盘上的“退出”点了也不会有反应。
+///
+/// 只看 `stop.flag`：它是“马上停”的瞬时请求；
+/// `manual_stop.flag` 是“别再自动拉起”的长期标记，会在 `--stop` 后一直存在，
+/// 不能拿来判断要不要中断一次命令行发起的启动/测试。
+pub fn stop_requested() -> bool {
+    crate::constants::flag_stop().exists()
 }
 
 pub fn now() -> DateTime<Local> {

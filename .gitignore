@@ -28,3 +28,4 @@ focus-hook.log
 focus_hook.dll
 focus_hook_v[123].dll
 deploy-watchdog-elevated.ps1
+.watchdog-tmp/

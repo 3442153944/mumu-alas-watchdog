@@ -34,10 +34,11 @@ alas:
 focus:
   # 焦点策略：minimize（UI 就绪后 Win32 最小化）
   #           hide_window（调用 MuMuManager control hide_window）
-  #           hook（注入 focus_hook.dll，保护期内拦截 SetForegroundWindow 等）
+  #           hook（注入 focus_hook_v5.dll，保护期内拦截 SetForegroundWindow 等）
+  # hook 模式有自保：注入失败 / 保护超过 150 秒会自动改用 Win32 最小化（等效手动点最小化）。
   mode: minimize
   # hook 模式使用的 DLL；相对路径按看门狗所在目录解析。
-  hook_dll: focus_hook.dll
+  hook_dll: focus_hook_v5.dll
 
 schedule:
   # 每天固定时间重启，例如 ["04:00", "16:00"]；为空则按 restart_interval_hours 间隔。

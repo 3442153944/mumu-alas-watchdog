@@ -134,5 +134,54 @@ fn all_four_pages_invert_normal_text_with_control_transparency() {
             }
         }
     }
+    // 按默认窗口尺寸和系统中文字体核对首屏，避免只在超高测试窗口中通过。
+    app.appearance = Appearance::default();
+    app.status = serde_json::json!({
+        "emulator": {"is_process_started": true, "is_android_started": true,
+            "pid": 55948, "state": "running", "working_set_gb": 3.72,
+            "private_gb": 7.04, "uptime_seconds": 16800},
+        "alas": {"webui_ok": true, "current_task": "空闲/等待任务"}
+    });
+    for (page, labels) in [
+        (
+            0,
+            &[
+                "看门狗",
+                "下次计划重启",
+                "MuMu 模拟器",
+                "ADB 连接",
+                "Alas 任务",
+                "看门狗资源",
+            ][..],
+        ),
+        (3, &["背景透明度", "控件透明度", "保存外观"][..]),
+    ] {
+        let ctx = egui::Context::default();
+        crate::gui::fonts::install(&ctx);
+        theme::apply(&ctx, &app.appearance);
+        app.page = page;
+        let output = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1020.0, 700.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| app.render(ctx),
+        );
+        for label in labels {
+            assert!(
+                output.shapes.iter().any(|shape| {
+                    let egui::Shape::Text(text) = &shape.shape else {
+                        return false;
+                    };
+                    text.galley.text() == *label
+                        && shape.clip_rect.contains_rect(text.visual_bounding_rect())
+                }),
+                "首屏未完整显示 {label}"
+            );
+        }
+    }
     std::fs::remove_file(path).unwrap();
 }

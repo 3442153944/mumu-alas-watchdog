@@ -1,5 +1,16 @@
-// 最小焦点拦截 DLL：IAT Hook user32 的焦点 API。
-// 保护开关：E:\fileSynchronization\inject-probe\focus_guard.on 存在时拦截。
+// 焦点保护 DLL（v5）。
+//
+// 两种拦截方式：
+//   1) 全局 CBT Hook：StartCbtGuard 由看门狗进程调用，系统会在窗口激活/聚焦时回调，
+//      只拦 MuMu / Alas 自己的窗口，其它窗口一律放行；
+//   2) IAT Hook：只在被显式注入的 MuMu 进程里给 user32 的焦点 API 打补丁。
+//      v4 的问题是“只要加载进来就改宿主 IAT”，而全局 CBT Hook 会把这个 DLL 注入到
+//      桌面上所有 GUI 进程（explorer/Taskmgr/随便什么程序），于是整个桌面都被改了；
+//      Hook 一撤、DLL 被卸载，宿主 IAT 里还留着失效指针，紧接着就是 0xc0000005 崩溃。
+//      v5 只在宿主是 MuMu 进程时才打补丁，其它进程只提供 CBT 回调。
+//
+// 保护开关：DLL 同目录下的 focus_guard.on 存在时才拦截。
+
 #include <windows.h>
 #include <string.h>
 #include <wchar.h>
@@ -9,6 +20,7 @@ static WCHAR g_guard_path[MAX_PATH] = {0};
 static WCHAR g_log_path[MAX_PATH] = {0};
 static HMODULE g_module = NULL;
 static HHOOK g_cbt_hook = NULL;
+static BOOL g_is_target_host = FALSE;
 
 typedef BOOL (WINAPI *PFN_SetForegroundWindow)(HWND);
 typedef BOOL (WINAPI *PFN_BringWindowToTop)(HWND);
@@ -26,6 +38,10 @@ static PFN_SetWindowPos        real_SetWindowPos = NULL;
 static PFN_SetFocus            real_SetFocus = NULL;
 static PFN_GetProcAddress      real_GetProcAddress = NULL;
 static volatile LONG g_blocked = 0;
+
+// 按窗口判断是否属于要拦的目标：同一窗口连续调用时走缓存，避免每帧都 OpenProcess。
+static HWND g_cache_window = NULL;
+static BOOL g_cache_match = FALSE;
 
 static void init_paths(HMODULE module) {
     if (GetModuleFileNameW(module, g_dir, MAX_PATH) == 0) return;
@@ -53,25 +69,49 @@ static BOOL guard_on(void) {
            GetFileAttributesW(g_guard_path) != INVALID_FILE_ATTRIBUTES;
 }
 
-static BOOL is_target_window(HWND window) {
-    HWND root = GetAncestor(window, GA_ROOT);
-    DWORD pid = 0;
-    GetWindowThreadProcessId(root, &pid);
-    if (pid == 0) return FALSE;
-    HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
-    if (process == NULL) return FALSE;
+// 宿主进程是不是我们真正要注入的 MuMu 进程（只有它们才需要改 IAT）。
+static BOOL current_process_is_target(void) {
     WCHAR path[MAX_PATH] = {0};
     DWORD size = MAX_PATH;
-    BOOL ok = QueryFullProcessImageNameW(process, 0, path, &size);
-    CloseHandle(process);
-    if (!ok) return FALSE;
+    if (!QueryFullProcessImageNameW(GetCurrentProcess(), 0, path, &size)) return FALSE;
     WCHAR *name = wcsrchr(path, L'\\');
     name = name ? name + 1 : path;
     return _wcsicmp(name, L"MuMuNxMain.exe") == 0 ||
-           _wcsicmp(name, L"MuMuNxDevice.exe") == 0 ||
-           _wcsicmp(name, L"MuMuManager.exe") == 0 ||
-           _wcsicmp(name, L"alas.exe") == 0 ||
-           _wcsicmp(name, L"electron.exe") == 0;
+           _wcsicmp(name, L"MuMuNxDevice.exe") == 0;
+}
+
+static BOOL is_target_window(HWND window) {
+    if (window == NULL) return FALSE;
+    if (window == g_cache_window) return g_cache_match;
+    BOOL match = FALSE;
+    HWND root = GetAncestor(window, GA_ROOT);
+    DWORD pid = 0;
+    GetWindowThreadProcessId(root, &pid);
+    if (pid != 0) {
+        HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+        if (process != NULL) {
+            WCHAR path[MAX_PATH] = {0};
+            DWORD size = MAX_PATH;
+            if (QueryFullProcessImageNameW(process, 0, path, &size)) {
+                WCHAR *name = wcsrchr(path, L'\\');
+                name = name ? name + 1 : path;
+                match = _wcsicmp(name, L"MuMuNxMain.exe") == 0 ||
+                        _wcsicmp(name, L"MuMuNxDevice.exe") == 0 ||
+                        _wcsicmp(name, L"alas.exe") == 0 ||
+                        _wcsicmp(name, L"electron.exe") == 0;
+            }
+            CloseHandle(process);
+        }
+    }
+    g_cache_window = window;
+    g_cache_match = match;
+    return match;
+}
+
+// 只拦目标窗口；目标进程以外的窗口（包括托盘菜单、控制台）一律放行。
+static BOOL should_block(HWND window) {
+    if (!guard_on()) return FALSE;
+    return is_target_window(window);
 }
 
 static void log_blocked(const char *api);
@@ -79,7 +119,7 @@ static void log_blocked(const char *api);
 static LRESULT CALLBACK CbtProc(int code, WPARAM wParam, LPARAM lParam) {
     if (code == HCBT_ACTIVATE || code == HCBT_SETFOCUS) {
         HWND window = (HWND)wParam;
-        if (guard_on() && is_target_window(window)) {
+        if (should_block(window)) {
             log_blocked(code == HCBT_ACTIVATE ? "CBT_ACTIVATE" : "CBT_SETFOCUS");
             return 1;
         }
@@ -112,23 +152,24 @@ static void log_blocked(const char *api) {
 }
 
 static BOOL WINAPI Hook_SetForegroundWindow(HWND window) {
-    if (guard_on()) { log_blocked("SetForegroundWindow"); return FALSE; }
+    if (should_block(window)) { log_blocked("SetForegroundWindow"); return FALSE; }
     return real_SetForegroundWindow ? real_SetForegroundWindow(window) : FALSE;
 }
 
 static BOOL WINAPI Hook_BringWindowToTop(HWND window) {
-    if (guard_on()) { log_blocked("BringWindowToTop"); return FALSE; }
+    if (should_block(window)) { log_blocked("BringWindowToTop"); return FALSE; }
     return real_BringWindowToTop ? real_BringWindowToTop(window) : FALSE;
 }
 
 static HWND WINAPI Hook_SetActiveWindow(HWND window) {
-    if (guard_on()) { log_blocked("SetActiveWindow"); return NULL; }
+    if (should_block(window)) { log_blocked("SetActiveWindow"); return NULL; }
     return real_SetActiveWindow ? real_SetActiveWindow(window) : NULL;
 }
 
 static BOOL WINAPI Hook_ShowWindow(HWND window, int command) {
-    if (guard_on() && (command == SW_SHOW || command == SW_SHOWNORMAL ||
-                       command == SW_SHOWDEFAULT || command == SW_RESTORE)) {
+    if (should_block(window) &&
+        (command == SW_SHOW || command == SW_SHOWNORMAL ||
+         command == SW_SHOWDEFAULT || command == SW_RESTORE)) {
         log_blocked("ShowWindow");
         return real_ShowWindow ? real_ShowWindow(window, SW_SHOWMINNOACTIVE) : FALSE;
     }
@@ -159,7 +200,7 @@ static FARPROC WINAPI Hook_GetProcAddress(HMODULE module, LPCSTR name) {
 
 static BOOL WINAPI Hook_SetWindowPos(HWND window, HWND insert_after, int x, int y,
                                      int width, int height, UINT flags) {
-    if (guard_on() && (flags & SWP_SHOWWINDOW)) {
+    if (should_block(window) && (flags & SWP_SHOWWINDOW)) {
         log_blocked("SetWindowPos");
         flags |= SWP_NOACTIVATE;
     }
@@ -169,7 +210,7 @@ static BOOL WINAPI Hook_SetWindowPos(HWND window, HWND insert_after, int x, int 
 }
 
 static HWND WINAPI Hook_SetFocus(HWND window) {
-    if (guard_on()) {
+    if (should_block(window)) {
         log_blocked("SetFocus");
         return NULL;
     }
@@ -253,8 +294,13 @@ BOOL WINAPI DllMain(HINSTANCE module, DWORD reason, LPVOID reserved) {
         DisableThreadLibraryCalls(module);
         g_module = module;
         init_paths(module);
-        log_line("focus_hook attached");
-        patch_iat(GetModuleHandleW(NULL));
+        // 只有被显式注入的 MuMu 进程才改 IAT；
+        // 被全局 CBT Hook 带进 explorer / Taskmgr / 控制台等进程时只提供服务，不动宿主的 IAT。
+        g_is_target_host = current_process_is_target();
+        if (g_is_target_host) {
+            log_line("focus_hook attached (target process, IAT hook)");
+            patch_iat(GetModuleHandleW(NULL));
+        }
     }
     return TRUE;
 }

@@ -215,7 +215,7 @@ impl Watchdog {
             }
             log::info!("[重启] 步骤 3/6：启动 MuMu 实例");
             // 按配置的焦点策略启动保护：minimize / hide_window / hook。
-            let focus_guard = crate::focus_guard::FocusGuard::start(
+            let mut focus_guard = crate::focus_guard::FocusGuard::start(
                 self.settings.focus_mode,
                 self.settings.focus_hook_dll_path(),
             );
@@ -223,7 +223,7 @@ impl Watchdog {
                 "[重启] 焦点策略: {}",
                 self.settings.focus_mode.as_str()
             );
-            let emulator_pid = self.emulator.launch()?;
+            let emulator_pid = self.emulator.launch_guarded(Some(&mut focus_guard))?;
             log::info!("[重启] 系统 API 确认 MuMu 已启动 pid={emulator_pid}");
             self.refresh_emulator_runtime();
             if self.manual_stop_pending() {
@@ -259,6 +259,7 @@ impl Watchdog {
                 success = true;
                 self.failures = 0;
                 self.cycle_count += 1;
+                self.reset_after_boot();
                 self.logwatch.note_scheduler_started();
                 self.last_cycle = Some(json!({
                     "time": util::now_text(),
@@ -333,12 +334,26 @@ impl Watchdog {
         }
     }
 
+    fn reset_after_boot(&mut self) {
+        // 新实例不能继承重启前的连续失败次数，给游戏一个检测周期进入前台。
+        self.adb_fail = 0;
+        self.emulator_missing = 0;
+        self.alas_missing = 0;
+        self.screen_fail = 0;
+        self.game_fail = 0;
+        self.last_screen = None;
+        self.next_screen_check = Some(
+            Local::now()
+                + Duration::from_secs(self.settings.screen_check_interval_seconds.max(20)),
+        );
+    }
+
     pub fn ensure_running_on_start(&mut self) -> Result<(), String> {
         log::info!("[启动] 检查初始运行环境...");
         self.refresh_emulator_runtime();
         let emulator_needs_start = !self.emulator.api_instance_alive();
         let alas_needs_start = self.alas.electron_main_pid().is_none();
-        let focus_guard = if emulator_needs_start || alas_needs_start {
+        let mut focus_guard = if emulator_needs_start || alas_needs_start {
             Some(crate::focus_guard::FocusGuard::start(
                 self.settings.focus_mode,
                 self.settings.focus_hook_dll_path(),
@@ -348,7 +363,7 @@ impl Watchdog {
         };
         if !self.emulator.api_instance_alive() {
             log::info!("[启动] 系统 API 确认模拟器未运行，正在启动");
-            let pid = self.emulator.launch()?;
+            let pid = self.emulator.launch_guarded(focus_guard.as_mut())?;
             log::info!("[启动] 系统 API 确认模拟器已启动 pid={pid}");
             self.refresh_emulator_runtime();
         }

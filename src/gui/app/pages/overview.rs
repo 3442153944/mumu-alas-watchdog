@@ -4,7 +4,7 @@ impl GuiApp {
     pub(in crate::gui::app) fn show_overview(&mut self, ui: &mut egui::Ui, _ctx: &egui::Context) {
         egui::ScrollArea::vertical().show(ui, |ui| {
             ui.heading("运行概览");
-            ui.add_space(14.0);
+            ui.add_space(4.0);
             ui.horizontal_wrapped(|ui| {
                 if ui.button("启动看门狗").clicked() {
                     self.spawn_self(&["--start"], "启动看门狗");
@@ -25,28 +25,31 @@ impl GuiApp {
                 }
             });
             ui.add_space(14.0);
-            for (title, key) in [
-                ("看门狗", "watchdog"),
-                ("看门狗资源", "self"),
-                ("下次计划重启", "next_restart"),
-                ("MuMu 模拟器", "emulator"),
-                ("ADB 连接", "adb"),
-                ("Alas 任务", "alas"),
-            ] {
-                egui::Frame::new()
-                    .fill(egui::Color32::TRANSPARENT)
-                    .corner_radius(10.0)
-                    .inner_margin(12.0)
-                    .show(ui, |ui| {
-                        ui.set_min_width(ui.available_width());
-                        ui.small(title);
-                        ui.add_space(5.0);
-                        ui.label(self.status_line(key));
+            theme::section(&self.appearance).show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.spacing_mut().item_spacing.y = 4.0;
+                for (title, key) in [
+                    ("看门狗", "watchdog"),
+                    ("下次计划重启", "next_restart"),
+                    ("MuMu 模拟器", "emulator"),
+                    ("ADB 连接", "adb"),
+                    ("Alas 任务", "alas"),
+                    ("看门狗资源", "self"),
+                ] {
+                    if key != "watchdog" {
+                        ui.separator();
+                    }
+                    ui.horizontal(|ui| {
+                        ui.add_sized(
+                            [132.0, 34.0],
+                            egui::Label::new(egui::RichText::new(title).small())
+                                .halign(egui::Align::Min),
+                        );
+                        ui.add(egui::Label::new(self.status_line(key)).wrap());
                     });
-                ui.add_space(6.0);
-            }
-            ui.add_space(8.0);
-            ui.add_space(16.0);
+                }
+            });
+            ui.add_space(6.0);
             ui.collapsing("开机启动与监督任务", |ui| {
                 ui.horizontal_wrapped(|ui| {
                     for (label, action) in [

@@ -24,7 +24,7 @@ use windows_sys::Win32::System::ProcessStatus::{
 };
 use windows_sys::Win32::System::Threading::{
     CreateRemoteThread, GetCurrentProcess, GetExitCodeThread, GetProcessHandleCount,
-    GetProcessTimes, OpenProcess, QueryFullProcessImageNameW, WaitForSingleObject,
+    GetProcessTimes, IsWow64Process, OpenProcess, QueryFullProcessImageNameW, WaitForSingleObject,
     PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows_sys::Win32::UI::Shell::{IsUserAnAdmin, ShellExecuteW};
@@ -418,14 +418,16 @@ pub fn inject_dll(pid: u32, dll: &std::path::Path) -> Result<(), String> {
         let process = OpenProcess(0x1F0FFF, 0, pid);
         if process.is_null() {
             return Err(format!(
-                "OpenProcess 失败: {}",
-                std::io::Error::last_os_error()
+                "OpenProcess 失败: {}｜{}",
+                std::io::Error::last_os_error(),
+                inject_failure_hint(pid)
             ));
         }
+        let mut remote: *mut std::ffi::c_void = std::ptr::null_mut();
         let result = (|| -> Result<(), String> {
             let utf16: Vec<u16> = dll_text.encode_utf16().chain(std::iter::once(0)).collect();
             let bytes_len = utf16.len() * 2;
-            let remote = VirtualAllocEx(
+            remote = VirtualAllocEx(
                 process,
                 std::ptr::null(),
                 bytes_len,
@@ -434,8 +436,9 @@ pub fn inject_dll(pid: u32, dll: &std::path::Path) -> Result<(), String> {
             );
             if remote.is_null() {
                 return Err(format!(
-                    "VirtualAllocEx 失败: {}",
-                    std::io::Error::last_os_error()
+                    "VirtualAllocEx 失败: {}｜{}",
+                    std::io::Error::last_os_error(),
+                    inject_failure_hint(pid)
                 ));
             }
             let mut written = 0usize;
@@ -448,8 +451,9 @@ pub fn inject_dll(pid: u32, dll: &std::path::Path) -> Result<(), String> {
             ) == 0
             {
                 return Err(format!(
-                    "WriteProcessMemory 失败: {}",
-                    std::io::Error::last_os_error()
+                    "WriteProcessMemory 失败: {}｜{}",
+                    std::io::Error::last_os_error(),
+                    inject_failure_hint(pid)
                 ));
             }
 
@@ -476,22 +480,75 @@ pub fn inject_dll(pid: u32, dll: &std::path::Path) -> Result<(), String> {
             );
             if thread.is_null() {
                 return Err(format!(
-                    "CreateRemoteThread 失败: {}",
-                    std::io::Error::last_os_error()
+                    "CreateRemoteThread 失败: {}｜{}",
+                    std::io::Error::last_os_error(),
+                    inject_failure_hint(pid)
                 ));
             }
-            WaitForSingleObject(thread, 10000);
+            let waited = WaitForSingleObject(thread, 10000);
             let mut exit_code = 0u32;
-            GetExitCodeThread(thread, &mut exit_code);
+            let code_ok = GetExitCodeThread(thread, &mut exit_code) != 0;
             CloseHandle(thread);
-            VirtualFreeEx(process, remote, 0, MEM_RELEASE);
-            if exit_code == 0 {
-                return Err("远程 LoadLibraryW 返回 0（注入失败）".to_string());
+            if waited == WAIT_TIMEOUT {
+                return Err(format!(
+                    "远程 LoadLibraryW 超过 10 秒未返回（目标可能在自己的 DllMain 里死锁）｜{}",
+                    inject_failure_hint(pid)
+                ));
+            }
+            if code_ok && exit_code == 0 {
+                return Err(format!(
+                    "远程 LoadLibraryW 返回 0（目标拒绝加载该 DLL）｜{}",
+                    inject_failure_hint(pid)
+                ));
             }
             Ok(())
         })();
+        // 失败路径同样要释放远程内存，否则每 300ms 重试一次就会在目标进程里漏一块。
+        if !remote.is_null() {
+            VirtualFreeEx(process, remote, 0, MEM_RELEASE);
+        }
         CloseHandle(process);
         result
+    }
+}
+
+/// 目标进程是否 32 位（WOW64）；无法查询时返回 None。
+pub fn is_wow64_process(pid: u32) -> Option<bool> {
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            return None;
+        }
+        let mut wow64: BOOL = 0;
+        let ok = IsWow64Process(handle, &mut wow64) != 0;
+        CloseHandle(handle);
+        if ok {
+            Some(wow64 != 0)
+        } else {
+            None
+        }
+    }
+}
+
+/// 注入失败时给出一句可以定位原因的判断：进程退出 / 位数不匹配 / 权限或保护。
+pub fn inject_failure_hint(pid: u32) -> String {
+    if !is_pid_alive(pid) {
+        return "目标进程已退出或正在退出（PID 可能已被其它进程复用）".to_string();
+    }
+    let target_wow64 = is_wow64_process(pid);
+    let self_wow64 = is_wow64_process(std::process::id());
+    match (target_wow64, self_wow64) {
+        (Some(true), Some(false)) => {
+            "目标是 32 位（WOW64）进程，64 位看门狗传入的 LoadLibraryW 地址在其中无效".to_string()
+        }
+        (Some(false), Some(true)) => {
+            "看门狗自身是 32 位进程，无法向 64 位目标注入".to_string()
+        }
+        (Some(_), Some(_)) => {
+            "目标与看门狗位数一致；多半是无法读取/创建远程线程（受保护进程或已进入退出流程）"
+                .to_string()
+        }
+        _ => "无法读取目标进程位数（权限不足或受保护）".to_string(),
     }
 }
 

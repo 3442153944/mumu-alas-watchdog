@@ -32,11 +32,13 @@ mod reload_tests {
         watchdog.logwatch.manual_stopped = true;
         watchdog.adb_fail = 2;
         let started_at = watchdog.started_at;
+        raw["focus"]["mode"] = serde_yaml::to_value("hide_window").unwrap();
         raw["schedule"]["restart_interval_hours"] = serde_yaml::to_value(12).unwrap();
         raw["schedule"]["restart_on_start"] = serde_yaml::Value::Bool(true);
         raw["health"]["check_interval_seconds"] = serde_yaml::to_value(120).unwrap();
         fs::write(&path, serde_yaml::to_string(&raw).unwrap()).unwrap();
         watchdog.reload_config().unwrap();
+        assert_eq!(watchdog.settings.focus_mode, crate::focus_guard::FocusMode::HideWindow);
         assert_eq!(watchdog.settings.restart_interval_hours, 12.0);
         assert_eq!(watchdog.settings.check_interval, 120);
         assert_eq!(watchdog.emulator.instance, 0);
@@ -50,6 +52,12 @@ mod reload_tests {
         assert_eq!(watchdog.settings.check_interval, 120);
         assert_eq!(watchdog.next_restart, next);
         assert!(watchdog.logwatch.manual_stopped);
+        watchdog.screen_fail = 6;
+        watchdog.game_fail = 5;
+        let now = Local::now();
+        watchdog.reset_after_boot();
+        assert_eq!((watchdog.screen_fail, watchdog.game_fail, watchdog.adb_fail), (0, 0, 0));
+        assert!(watchdog.next_screen_check.unwrap() >= now + Duration::from_secs(20));
         drop(watchdog);
         fs::remove_dir_all(root).unwrap();
     }

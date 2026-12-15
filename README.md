@@ -28,7 +28,8 @@
 - **Alas 三种启动模式**：`webui`（headless 启动 gui.py，浏览器看 WebUI）、`ui`（Electron 窗口）、
   `minimize`（Electron 启动后最小化）；WebUI 模式在配置页提供“打开配置页面”按钮；
 - **MuMu 焦点策略**：`minimize` / `hide_window` / `hook` 三选一；`hook` 通过注入
-  `focus_hook_v4.dll` + 全局 CBT Hook 阻止 MuMu 启动时抢前台，UI 就绪后无激活最小化；
+  `focus_hook_v5.dll` + 全局 CBT Hook 阻止 MuMu 启动时抢前台，UI 就绪后无激活最小化；
+  **注入失败 / 保护超时会自动降级为 Win32 最小化**（等效手动点最小化），不会把桌面卡住；
 - **低开销**：守护进程空闲约 0.1% 单核 / 15 MB 内存。
 
 ## 工作原理
@@ -81,25 +82,40 @@
 
 ### `focus.mode`（仅 MuMu）
 
+在「配置 → MuMu 窗口与焦点 → 模拟器最小化方式」选择，保存热重载后下次启动生效。
+`control launch` 报错时，最多观察实例进程 15 秒。实例已出现则保留当前焦点策略，仍未出现才停止 Hook 并补发一次。
+命令成功时仍按配置的启动超时等待。完整重启成功后清空旧的连续失败计数，隔一个检测周期再检查画面。
+
 | 值 | 行为 |
 | --- | --- |
 | `minimize` | 启动后 Win32 无激活最小化 |
 | `hide_window` | 启动后调用 `MuMuManager control hide_window` 隐藏 MuMu 窗口 |
-| `hook` | 向 MuMuManager / MuMuNxMain / MuMuNxDevice 注入 `focus_hook_v4.dll`，Hook `SetForegroundWindow`、`BringWindowToTop`、`SetActiveWindow`、`ShowWindow`、`SetWindowPos`、`SetFocus`，并安装全局 `WH_CBT` Hook，UI 就绪后清开关并最小化 |
+| `hook` | 向 MuMuNxMain / MuMuNxDevice 注入 `focus_hook_v5.dll`，Hook `SetForegroundWindow`、`BringWindowToTop`、`SetActiveWindow`、`ShowWindow`、`SetWindowPos`、`SetFocus`，并安装全局 `WH_CBT` Hook，UI 就绪后清开关并最小化；**注入不上时自动降级为最小化** |
 
 `hook` 模式实测完整重启期间前台窗口不变；DLL 文件需放在看门狗同目录，配置项：
 
 ```yaml
 focus:
   mode: hook
-  hook_dll: focus_hook_v4.dll
+  hook_dll: focus_hook_v5.dll
 ```
 
-构建 Hook DLL：
+运行根目录的 `build.ps1` 会从 `tools/focus_hook.c` 编译 Hook DLL 并随程序打包。
 
-```powershell
-gcc -shared -O2 -o focus_hook_v4.dll tools/focus_hook.c -luser32 -lkernel32
-```
+#### hook 模式的自保与降级
+
+- **保护开关有时限**：`focus_guard.on` 最多存在 150 秒；重启流程卡住时到点自动撤掉开关，
+  改用 Win32 最小化持续压住 MuMu 窗口，避免一个卡住的重启把整个桌面焦点锁死；
+- **注入失败自动降级**：DLL 缺失 / CBT Hook 装不上 → 立刻降级；MuMu 主进程
+  （`MuMuNxMain.exe` / `MuMuNxDevice.exe`）连续 8 次注入失败 → 降级；
+  MuMuManager 是短命控制进程，排除在主动注入和窗口拦截之外。
+- **降级动作**：删除 `focus_guard.on`（已注入的 Hook 立刻变成直通），此后每 500ms
+  用 `SW_MINIMIZE` 把 MuMu 窗口压下去——等价于手动点最小化；
+- **DLL 只在 MuMu 进程里改 IAT**：全局 CBT Hook 会把这个 DLL 带进桌面上所有 GUI 进程，
+  v4 会顺手改掉宿主的 IAT（explorer / Taskmgr / 控制台全中招，Hook 一撤就 `0xc0000005` 崩溃）；
+  v5 只在宿主是 MuMu 进程时才打补丁，其它进程仅提供 CBT 回调；
+- **只拦目标窗口**：IAT/CBT 拦截都先按窗口所属进程判断，托盘菜单、控制台、其它程序一律放行；
+- 看门狗启动时会清理上次残留的 `focus_guard.on`，避免上一轮被强杀后 Hook 一直关着。
 
 
 - 启动 GUI / 守护 / 重启 / 安装监督者时，如果当前不是管理员，会自动用 `ShellExecuteW("runas")`
@@ -153,20 +169,36 @@ gcc -shared -O2 -o focus_hook_v4.dll tools/focus_hook.c -luser32 -lkernel32
 
 ## 构建
 
-要求：Windows 10/11 x64、Rust 1.88+（MSVC 工具链）。
+需要 Windows 10/11 x64、PowerShell 7、Rust 1.88+（`x86_64-pc-windows-msvc`）、Visual Studio Build Tools 的「使用 C++ 的桌面开发」组件和 Windows SDK。
 
 ```powershell
 cd F:\自动化脚本
-cargo build --release
-# 产物: target\release\MuMuAlasWatchdog.exe（约 9.2 MB）
+pwsh -NoProfile -File .\build.ps1
 ```
+
+脚本默认编译 x64 DLL、运行 Release 测试并构建 EXE。成功后输出
+`target\MuMuAlasWatchdog-win-x64.zip` 和 SHA-256。压缩包只包含 EXE、示例配置和 DLL。
+构建不会替换当前运行的看门狗，也不会修改本机配置或重启模拟器。
+
+依赖已缓存时可用 `.\build.ps1 -Offline`。只需快速打包时可加 `-SkipTests`。
+
+### 覆盖更新
+
+退出旧版看门狗界面和后台后，在项目根目录运行 `pwsh -NoProfile -File .\update.ps1`。
+默认使用上一步生成的 ZIP。可用 `-Package` 指定本地可信发布包，用 `-InstallDir` 指定已有安装目录。
+脚本只替换 EXE、DLL 和示例配置，不比较版本号，保留 `config.yml`、外观和日志。
+更新项目根目录时，如果本地构建的 EXE 或 DLL 与 ZIP 内文件的 SHA-256 相同，会直接移入该原件，ZIP 仍可用于分发。
+文件被锁定且无法替换时，脚本会尝试还原已替换的文件。已加载旧 DLL 的 MuMu 进程需重启后使用新版本。
+
+更新后从原目录启动。自启快捷方式通过 Windows Shell 直接创建或更新，指向该目录下的 EXE。
+系统临时目录不可写时，命令输出和截图会改用程序目录的 `.watchdog-tmp`。
 
 部署时只需要：
 
 - `MuMuAlasWatchdog.exe`
 - `config.example.yml`（首次运行生成 config.yml，之后读取 config.yml）
 - 可选 `icon.ico`（托盘图标优先使用 exe 内嵌资源，文件仅作兜底）
-- 可选 `focus_hook_v4.dll`（仅 `focus.mode: hook` 需要，必须与 exe 同目录）
+- 可选 `focus_hook_v5.dll`（仅 `focus.mode: hook` 需要，必须与 exe 同目录）
 
 托盘/窗口图标和背景图片通过 `build.rs` 在构建期嵌入，`assets/` 不需要随程序分发。
 `cargo build`（debug）会生成带控制台的版本，便于查看 CLI 日志。
@@ -298,7 +330,7 @@ F:\自动化脚本\
 ├─ docs\gui-rust.png            # 控制台截图
 ├─ tests\core.rs                # 计划/工具集成测试
 ├─ tools\focus_hook.c           # 焦点 Hook DLL 源码
-├─ focus_hook_v4.dll            # focus.mode=hook 时注入 MuMu 的 DLL
+├─ focus_hook_v5.dll            # focus.mode=hook 时注入 MuMu 的 DLL
 ├─ config.example.yml           # 配置示例
 ├─ icon.ico                     # 托盘图标兜底
 └─ MuMuAlasWatchdog.exe         # 正式入口
@@ -313,13 +345,78 @@ F:\自动化脚本\
 回退方法：先 `MuMuAlasWatchdog.exe --stop` 停 Rust 看门狗，再到
 `F:\自动化脚本-python-legacy` 执行 `python -m mumu_alas_watchdog --start` 并重新安装自启。
 
+## 验证记录（2026-11-24）
+
+线上事故复盘的修复记录（`hook` 模式把桌面焦点锁死 + 托盘点了没反应）：
+
+- **现象**：10:29 的重启卡在“等待 MuMu 实例进程出现”，`focus_guard.on` 一直没被删除；
+  托盘“立即重启/退出”全部无效，日志停在 10:32:25；
+- **证据**：`focus-hook.log` 里全局 CBT Hook 把 DLL 注入到了桌面上大量 GUI 进程
+  （`focus_hook attached` / `IAT patched functions=0` 刷屏）；事件日志 10:32:31
+  `Taskmgr.exe` 在 `focus_hook_v4.dll_unloaded` 上 `0xc0000005`；10:30:21 / 10:30:27
+  另有两个 `MuMuAlasWatchdog.exe` 实例在 `msvcrt.dll` 崩溃（`0xc0000005` / `0xc000041d`，
+  都是被 CBT Hook 带进去的 v4 DLL 改了宿主 IAT 之后又跟着 Hook 一起卸载）；
+  `focus-hook.log` 还记录了 `pid=5776 blocked SetForegroundWindow`——看门狗自己的
+  `SetForegroundWindow` 被自己注入的 Hook 拦掉了，托盘菜单自然点不动；
+- **修复**：`focus_hook_v5.dll` 只在宿主是 MuMu 进程时才打 IAT 补丁，拦截按窗口归属过滤；
+  `focus_guard.rs` 增加降级（注入失败 / 保护超过 150 秒 → 删除开关改 Win32 最小化）；
+  `inject_dll` 失败时释放远程内存并打印 `os error 87` 的具体判断（目标已退出 / 位数不匹配 / 受保护）；
+  启动模拟器、等 ADB、硬恢复等长循环可被停止标记打断；托盘退出不再在托盘线程里跑 taskkill，
+  15 秒未有序退出则强退；看门狗启动时清理残留的 `focus_guard.on`；
+  `run_cmd` 的输出改走临时文件（不再用管道），避免 adb 这类会 fork 后台 server 的程序
+  把看门狗卡死在读管道上；
+- **验证**：`cargo test --release` 全绿（20 + 8 + 1 项）；`gcc -shared -O2 -o focus_hook_v5.dll
+  tools/focus_hook.c -luser32 -lkernel32` 无告警；`--check` 读取新配置正常。
+
+### 另一个根因：ADB 一整天连不上（不是看门狗的问题）
+
+- **现象**：10:27 起 `adb devices` 一直为空，`adb connect 127.0.0.1:16384` 报 **10061 积极拒绝**，
+  宿主没有任何进程监听 16384；巡检连续 165+ 次 ADB 异常，看门狗反复重启模拟器也治不好；
+- **根因**：10:26:52 MuMu 把「ADB 调试」模式写成了 `remote_connect`
+  （`F:\mm\MuMuPlayer\vms\MuMuPlayer-15.0-0\configs\customer_config.json` 里的
+  `other_setting.adb_debug_setting.mode.choose`）。这个模式下 guest 的 `adbd`
+  **不监听 TCP 5555**（`getprop service.adb.tcp.port` 为空），宿主的 16384→5555 转发没有目标，
+  MuMuManager 自己的 `adb -c connect` 也只会回 `vm not ready`；
+- **判断方法**（不需要 ADB，走 MuMu 自己的通道）：
+  ```powershell
+  MuMuManager.exe sh -v 0 -c "getprop sys.boot_completed"     # 1 = Android 已启动
+  MuMuManager.exe sh -v 0 -c "getprop service.adb.tcp.port"   # 空 = adbd 没开 TCP
+  ```
+- **修复（实测重启模拟器后仍有效）**：
+  ```powershell
+  MuMuManager.exe sh -v 0 -c "setprop persist.adb.tcp.port 5555"
+  MuMuManager.exe sh -v 0 -c "stop adbd; start adbd"
+  adb connect 127.0.0.1:16384
+  ```
+  同时把 `customer_config.json` 的 adb 模式改回 `other_setting.adb_debug_setting.mode.local_connect`
+  （只改 `.nemu` 里的转发规则没用，模式值会决定 `hostip` 绑到 0.0.0.0 还是 127.0.0.1）；
+- **遗留僵尸**：10:31 那次混乱留下一个 `MuMuNxMain.exe` pid=9544（0~2MB、无窗口，
+  管理员 `Stop-Process -Force` 也杀不掉，`OpenProcess` 报 5、`CreateRemoteThread` 报 87）；
+  它同时是当时“注入失败”报错的来源——不是注入器的问题，是目标进程本身坏了，重启系统才会清掉；
+- **修复后实测**：18:07 手动触发一次完整重启，**37 秒**完成：
+  hook 注入 4 个进程 → ADB 10 秒恢复 → Alas WebUI 4 秒就绪 → 收尾最小化 3 个窗口；
+  下一次定时重启 00:07:25，截图存活检测正常。
+
+### 本次事故的时间线（日志复核）
+
+| 时间 | 事件 |
+| --- | --- |
+| 10:29:34 | ADB 连续 3 次异常，触发完整重启 |
+| 10:29:46 | hook 保护武装：写 `focus_guard.on` + 全局 CBT Hook，注入 `MuMuNxMain` 28700 成功 |
+| 10:29:48 | `control launch` 因 `拒绝访问 (os error 5)` 失败；开始等实例进程 |
+| 10:30:19~10:32:25 | 每 30 秒输出一次“等待系统进程出现中”，重启流程卡住，保护开关一直关着 |
+| 10:30:21 / 10:30:27 | 两个被 CBT Hook 注入 v4 DLL 的看门狗实例在 `msvcrt.dll` 崩溃 |
+| 10:31:24 | 注入 `MuMuNxMain` 9544 失败：`CreateRemoteThread 参数错误 (os error 87)`；8 秒后 46680 注入成功 |
+| 10:32:11 / 10:32:16 | 托盘“退出”两次都在 `kill_other_watchdog_processes`（pid=49528）上卡住 5 秒 |
+| 10:32:31 | `Taskmgr.exe` 在 `focus_hook_v4.dll_unloaded` 上崩溃（Hook 卸载后 IAT 还指着已卸载的 DLL） |
+
 ## 验证记录（2026-11-15）
 
 - `cargo test --release`：全部通过（lib + 计划/工具集成测试 + 单文件 ≤1000 行检查）；
 - **webui 模式**：ALAS 以 `toolkit\python.exe gui.py --run alas` 后台运行，无 Electron 窗口；
   `http://127.0.0.1:22267` 返回 **200**，进程树为 Python（`python.exe` → 子进程），
   MuMu 保持最小化；
-- **hook 模式**：注入 `MuMuManager.exe` / `MuMuNxMain.exe` / `MuMuNxDevice.exe`，
+- **hook 模式**：注入 `MuMuNxMain.exe` / `MuMuNxDevice.exe`，
   全局 CBT Hook 安装成功；完整重启约 1分20秒，期间前台窗口变化 **0 次**，
   结束后 MuMu 主窗口与实例窗口均 `minimized`，保护开关自动删除；
 - **视觉配置按钮**：`paths.launch_mode = webui` 时，配置页“Alas 启动方式”右侧显示

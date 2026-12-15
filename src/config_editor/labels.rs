@@ -2,6 +2,9 @@
 pub(super) fn label(key: &str) -> &str {
     match key {
         "paths" => "程序与路径",
+        "focus" => "MuMu 窗口与焦点",
+        "mode" => "模拟器最小化方式",
+        "hook_dll" => "Hook DLL 路径（仅 Hook 模式）",
         "alas" => "Alas 配置",
         "schedule" => "重启计划",
         "health" => "健康检查与恢复",

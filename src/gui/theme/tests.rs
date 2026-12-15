@@ -11,12 +11,12 @@ fn transparency_has_clear_endpoints_and_defaults() {
 #[test]
 fn intermediate_transparency_does_not_brighten_beyond_either_layer() {
     let background = egui::Color32::from_rgb(224, 220, 212);
-    let foreground = PANEL_BLUE;
     for transparency in [0.0, 16.0, 55.0, 84.0, 100.0] {
         let appearance = Appearance {
             controls_transparency: transparency,
             ..Default::default()
         };
+        let foreground = surface_color(&appearance);
         let surface = surface(&appearance);
         let blended = background.blend(surface);
         for channel in 0..3 {

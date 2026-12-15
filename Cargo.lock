@@ -2017,7 +2017,9 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_yaml",
+ "tempfile",
  "ureq",
+ "windows",
  "windows-sys 0.59.0",
 ]
 

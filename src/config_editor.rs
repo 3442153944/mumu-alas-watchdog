@@ -105,11 +105,11 @@ impl ConfigEditor {
         egui::ScrollArea::vertical().show(ui, |ui| {
             let defaults: Value = serde_yaml::from_str(DEFAULT_CONFIG_TEXT).unwrap();
             for section in [
-                "paths", "alas", "schedule", "health", "timeouts", "process", "monitor", "logging",
+                "paths", "focus", "alas", "schedule", "health", "timeouts", "process", "monitor", "logging",
                 "advanced",
             ] {
                 egui::CollapsingHeader::new(label(section))
-                    .default_open(matches!(section, "paths" | "alas" | "schedule" | "health"))
+                    .default_open(matches!(section, "paths" | "focus" | "alas" | "schedule" | "health"))
                     .show(ui, |ui| {
                         let Some(fields) = defaults[section].as_mapping() else {
                             return;

@@ -17,41 +17,33 @@ pub(in crate::gui) fn content_panel<R>(
         })
 }
 pub(in crate::gui) fn transparency_slider(ui: &mut egui::Ui, value: &mut f32) -> egui::Response {
-    egui::Frame::new()
-        .fill(with_transparency(PANEL_BLUE, 25.0))
-        .stroke(egui::Stroke::new(
-            1.0,
-            egui::Color32::WHITE.gamma_multiply_u8(130),
-        ))
-        .corner_radius(8.0)
-        .inner_margin(egui::vec2(12.0, 6.0))
-        .show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            let width = (ui.available_width() - 86.0).max(120.0);
-            let style = ui.style_mut();
-            style.spacing.slider_width = width;
-            style.spacing.slider_rail_height = 8.0;
-            style.visuals.extreme_bg_color = PANEL_BLUE;
-            style.visuals.override_text_color = None;
-            style.visuals.widgets.noninteractive.fg_stroke.color =
-                text::foreground(PANEL_BLUE, 0.0);
-            style.visuals.selection.bg_fill = PANEL_BLUE;
-            style.visuals.selection.stroke.color = egui::Color32::WHITE;
-            for widget in [
-                &mut style.visuals.widgets.inactive,
-                &mut style.visuals.widgets.hovered,
-                &mut style.visuals.widgets.active,
-            ] {
-                widget.bg_fill = PANEL_BLUE;
-                widget.weak_bg_fill = PANEL_BLUE;
-                widget.fg_stroke = egui::Stroke::new(2.0, text::foreground(PANEL_BLUE, 0.0));
-            }
-            ui.add(
-                egui::Slider::new(value, 0.0..=100.0)
-                    .suffix("%")
-                    .step_by(1.0)
-                    .trailing_fill(true),
-            )
-        })
-        .inner
+    ui.scope(|ui| {
+        let width = (ui.available_width() - 86.0).max(120.0);
+        let style = ui.style_mut();
+        style.spacing.slider_width = width;
+        style.spacing.interact_size.y = 24.0;
+        style.spacing.slider_rail_height = 5.0;
+        style.visuals.extreme_bg_color = egui::Color32::from_rgb(148, 180, 205);
+        style.visuals.override_text_color = None;
+        style.visuals.widgets.noninteractive.fg_stroke.color = text::foreground(PANEL_BLUE, 0.0);
+        style.visuals.selection.bg_fill = PANEL_BLUE;
+        style.visuals.selection.stroke.color = egui::Color32::WHITE;
+        for widget in [
+            &mut style.visuals.widgets.inactive,
+            &mut style.visuals.widgets.hovered,
+            &mut style.visuals.widgets.active,
+        ] {
+            widget.bg_fill = PANEL_BLUE;
+            widget.weak_bg_fill = PANEL_BLUE;
+            widget.fg_stroke = egui::Stroke::new(2.0, text::foreground(PANEL_BLUE, 0.0));
+        }
+        ui.add(
+            egui::Slider::new(value, 0.0..=100.0)
+                .fixed_decimals(0)
+                .suffix("%")
+                .step_by(1.0)
+                .trailing_fill(true),
+        )
+    })
+    .inner
 }

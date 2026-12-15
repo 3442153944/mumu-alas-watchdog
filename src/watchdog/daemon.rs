@@ -89,10 +89,20 @@ fn perform_manual_shutdown() {
 }
 
 /// 托盘“退出看门狗”入口（运行在守护进程内，自己会被 self_pid 排除）。
+///
+/// 停止标记必须立刻落盘；结束其它实例要跑 taskkill（每个可能几秒），
+/// 放到后台线程里，绝不能阻塞托盘线程——否则右键菜单会像“点了没反应”。
+/// 15 秒还没有序退出就强退：托盘退出是用户最后的刹车。
 pub fn request_manual_shutdown() {
-    // 清掉可能残留的客户端 PID，避免误排除。
     let _ = fs::remove_file(constants::stop_requester_file());
-    perform_manual_shutdown();
+    let _ = fs::write(constants::flag_stop(), util::now_text());
+    let _ = fs::write(constants::manual_stop_flag(), util::now_text());
+    std::thread::spawn(|| {
+        std::thread::sleep(Duration::from_secs(15));
+        log::warn!("[退出] 托盘退出请求 15 秒内未完成，强制结束看门狗进程");
+        kill_other_watchdog_processes();
+        std::process::exit(0);
+    });
 }
 
 /// 命令行 `--stop` 入口：先登记自己的 PID，守护清理时不要把它杀掉。
@@ -126,6 +136,15 @@ pub fn run_daemon(settings: Settings) -> Result<(), String> {
         crate::reload::request_path(),
     ] {
         let _ = fs::remove_file(path);
+    }
+    // 上一轮如果是在“保护期”里被强杀/crash 的，focus_guard.on 会留在磁盘上，
+    // 已注入 MuMu 的 Hook 会一直把关着：新实例启动时先清掉这个残留开关。
+    if let Some(dir) = settings.focus_hook_dll_path().parent() {
+        let guard_file = dir.join("focus_guard.on");
+        if guard_file.exists() {
+            log::warn!("[焦点] 清理上次残留的保护开关: {}", guard_file.display());
+            let _ = fs::remove_file(guard_file);
+        }
     }
     crate::integrations::upgrade_supervisor_if_needed();
     let mut tray = match crate::tray::Tray::start("MuMu + Alas 看门狗（运行中）") {

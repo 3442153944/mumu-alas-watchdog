@@ -1,61 +1,86 @@
 //! 系统集成：开机自启快捷方式、计划任务监督者（每 2 分钟 --ensure）。
 
-use std::path::Path;
+use crate::{constants, util};
+use std::os::windows::ffi::OsStringExt;
+use std::path::{Path, PathBuf};
+use windows::{
+    core::{w, Interface, HSTRING},
+    Win32::{
+        Foundation::RPC_E_CHANGED_MODE,
+        System::Com::{
+            CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, IPersistFile,
+            CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
+        },
+        UI::{
+            Shell::{
+                FOLDERID_Startup, IShellLinkW, SHGetKnownFolderPath, ShellLink, KF_FLAG_DEFAULT,
+            },
+            WindowsAndMessaging::SW_SHOWMINNOACTIVE,
+        },
+    },
+};
 
-use crate::constants;
-use crate::util;
-
-fn powershell(script: &str) -> util::CmdResult {
-    util::run_cmd(
-        "powershell",
-        &["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", script],
-        std::time::Duration::from_secs(60),
-    )
+// GUI 线程可能已由框架初始化 COM。仅平衡本次成功的初始化调用。
+struct ComScope(bool);
+impl ComScope {
+    fn enter() -> windows::core::Result<Self> {
+        let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        if hr == RPC_E_CHANGED_MODE {
+            return Ok(Self(false));
+        }
+        hr.ok()?;
+        Ok(Self(true))
+    }
+}
+impl Drop for ComScope {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe { CoUninitialize() };
+        }
+    }
 }
 
-fn ps_quote(text: &str) -> String {
-    format!("'{}'", text.replace('\'', "''"))
+fn startup_shortcut() -> Result<PathBuf, String> {
+    let _com = ComScope::enter().map_err(|e| format!("初始化 COM 失败: {e}"))?;
+    unsafe {
+        let path = SHGetKnownFolderPath(&FOLDERID_Startup, KF_FLAG_DEFAULT, None)
+            .map_err(|e| format!("查询当前用户的启动目录失败: {e}"))?;
+        let dir = PathBuf::from(std::ffi::OsString::from_wide(path.as_wide()));
+        CoTaskMemFree(Some(path.0.cast()));
+        Ok(dir.join(constants::AUTOSTART_SHORTCUT_NAME))
+    }
+}
+
+fn save_shortcut(path: &Path, exe: &Path, dir: &Path) -> windows::core::Result<()> {
+    let _com = ComScope::enter()?;
+    unsafe {
+        let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
+        link.SetPath(&HSTRING::from(exe.as_os_str()))?;
+        link.SetArguments(w!("--start"))?;
+        link.SetWorkingDirectory(&HSTRING::from(dir.as_os_str()))?;
+        link.SetShowCmd(SW_SHOWMINNOACTIVE)?;
+        link.SetDescription(w!("MuMu + Alas watchdog"))?;
+        let file: IPersistFile = link.cast()?;
+        file.Save(&HSTRING::from(path.as_os_str()), true)
+    }
 }
 
 pub fn install_autostart() -> Result<(), String> {
-    let appdata = std::env::var("APPDATA").map_err(|_| "找不到 APPDATA 环境变量".to_string())?;
-    let shortcut = Path::new(&appdata)
-        .join("Microsoft")
-        .join("Windows")
-        .join("Start Menu")
-        .join("Programs")
-        .join("Startup")
-        .join(constants::AUTOSTART_SHORTCUT_NAME);
-    let script = format!(
-        "$ws = New-Object -ComObject WScript.Shell; $lnk = $ws.CreateShortcut({}); $lnk.TargetPath = {}; $lnk.Arguments = '--start'; $lnk.WorkingDirectory = {}; $lnk.WindowStyle = 7; $lnk.Description = 'MuMu + Alas watchdog'; $lnk.Save()",
-        ps_quote(&shortcut.to_string_lossy()),
-        ps_quote(&constants::app_path().to_string_lossy()),
-        ps_quote(&constants::wd_dir().to_string_lossy()),
-    );
-    let result = powershell(&script);
-    if result.rc != 0 || !shortcut.exists() {
-        return Err(format!(
-            "创建开机自启快捷方式失败: {}",
-            result.combined()
-        ));
-    }
-    Ok(())
+    let shortcut = startup_shortcut()?;
+    save_shortcut(&shortcut, constants::app_path(), constants::wd_dir())
+        .map_err(|e| format!("创建开机自启快捷方式失败（{}）: {e}", shortcut.display()))
 }
 
 pub fn uninstall_autostart() -> Result<(), String> {
-    let appdata = std::env::var("APPDATA").map_err(|_| "找不到 APPDATA 环境变量".to_string())?;
-    let shortcut = Path::new(&appdata)
-        .join("Microsoft")
-        .join("Windows")
-        .join("Start Menu")
-        .join("Programs")
-        .join("Startup")
-        .join(constants::AUTOSTART_SHORTCUT_NAME);
-    if shortcut.exists() {
-        std::fs::remove_file(&shortcut)
-            .map_err(|err| format!("删除开机自启快捷方式失败: {err}"))?;
+    let shortcut = startup_shortcut()?;
+    match std::fs::remove_file(&shortcut) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!(
+            "删除开机自启快捷方式失败（{}）: {e}",
+            shortcut.display()
+        )),
     }
-    Ok(())
 }
 
 pub fn install_supervisor() -> Result<(), String> {
@@ -107,15 +132,12 @@ pub fn supervisor_installed() -> bool {
 fn supervisor_is_highest() -> bool {
     let result = util::run_cmd(
         "schtasks",
-        &[
-            "/Query",
-            "/TN",
-            constants::SUPERVISOR_TASK_NAME,
-            "/XML",
-        ],
+        &["/Query", "/TN", constants::SUPERVISOR_TASK_NAME, "/XML"],
         std::time::Duration::from_secs(20),
     );
-    result.stdout.contains("<RunLevel>HighestAvailable</RunLevel>")
+    result
+        .stdout
+        .contains("<RunLevel>HighestAvailable</RunLevel>")
         || result.stdout.contains("<RunLevel>Highest</RunLevel>")
 }
 
@@ -131,5 +153,36 @@ pub fn upgrade_supervisor_if_needed() {
     match install_supervisor() {
         Ok(()) => log::info!("[权限] 监督者计划任务已升级为 HIGHEST，可在后台无弹窗拉起看门狗"),
         Err(err) => log::warn!("[权限] 升级监督者计划任务失败: {err}"),
+    }
+}
+
+#[test]
+fn update_shortcut_in_isolated_folder() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("测试 快捷方式.lnk");
+    let exe = std::env::current_exe().unwrap();
+    save_shortcut(&path, &exe, dir.path()).unwrap();
+    save_shortcut(&path, &exe, dir.path()).unwrap();
+    let _com = ComScope::enter().unwrap();
+    unsafe {
+        let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).unwrap();
+        let file: IPersistFile = link.cast().unwrap();
+        file.Load(
+            &HSTRING::from(path.as_os_str()),
+            windows::Win32::System::Com::STGM_READ,
+        )
+        .unwrap();
+        let mut args = [0u16; 64];
+        link.GetArguments(&mut args).unwrap();
+        assert_eq!(
+            String::from_utf16_lossy(&args).trim_end_matches('\0'),
+            "--start"
+        );
+        let mut work = [0u16; 1024];
+        link.GetWorkingDirectory(&mut work).unwrap();
+        assert_eq!(
+            Path::new(String::from_utf16_lossy(&work).trim_end_matches('\0')),
+            dir.path()
+        );
     }
 }
